@@ -1,4 +1,4 @@
-From a5aed7423b691fa399d5137ffd956754082d2522 Mon Sep 17 00:00:00 2001
+From 2bce623743fc8a73c1c7b9e229d7eb14e2e3e357 Mon Sep 17 00:00:00 2001
 From: fab <faibiantorrestech@gmail.com>
 Date: Sat, 14 Nov 2026 02:17:34 -0600
 Subject: [PATCH] feat(app blocker): growing wait between unlocks and emergency
@@ -33,23 +33,23 @@ Claude-Session: https://claude.ai/code/session_01AeXNKkBfqarSMLZWk676Bs
  .../neth/iecal/curbox/data/models/Settings.kt |   3 +-
  .../data/models/SettingsChangeDelayConfig.kt  |   5 +-
  .../curbox/data/models/UnlockGapConfig.kt     |  93 ++++++++
- .../curbox/data/models/WarningScreenConfig.kt |   5 +
+ .../curbox/data/models/WarningScreenConfig.kt |   7 +
  .../hardcoded/TransientSystemPackages.kt      |  15 ++
  .../curbox/ui/activity/FragmentActivity.kt    |   2 +
- .../curbox/ui/activity/WarningActivity.kt     | 126 +++++++++-
+ .../curbox/ui/activity/WarningActivity.kt     | 160 ++++++++++++-
  .../main/reducers/ReducersFragment.kt         |   8 +
  .../reducers/advanced/UnlockGapFragment.kt    | 221 ++++++++++++++++++
- .../shared/WarningConfigFormController.kt     |  72 +++++-
+ .../shared/WarningConfigFormController.kt     |  74 +++++-
  .../java/neth/iecal/curbox/utils/DataStore.kt |  89 ++++++-
- .../curbox/utils/RestrictionComparator.kt     |  29 ++-
+ .../curbox/utils/RestrictionComparator.kt     |  30 ++-
  .../iecal/curbox/utils/SettingsBackupCodec.kt |   6 +
  .../curbox/utils/SettingsChangeDelayUtils.kt  |   2 +
  .../res/layout/dialog_warning_overlay.xml     |  20 ++
  app/src/main/res/layout/fragment_reducers.xml |  63 +++++
  .../main/res/layout/fragment_unlock_gap.xml   | 174 ++++++++++++++
- .../res/layout/fragment_warning_config.xml    | 100 ++++++++
- app/src/main/res/values/strings.xml           |  35 +++
- 20 files changed, 1171 insertions(+), 7 deletions(-)
+ .../res/layout/fragment_warning_config.xml    | 115 +++++++++
+ app/src/main/res/values/strings.xml           |  37 +++
+ 20 files changed, 1227 insertions(+), 7 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/data/models/UnlockGapConfig.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/hardcoded/TransientSystemPackages.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/UnlockGapFragment.kt
@@ -366,10 +366,10 @@ index 00000000..fefbcd5d
 +        }
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt
-index 4dca2361..62f096f0 100755
+index 4dca2361..63e58ac0 100755
 --- a/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt
 +++ b/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt
-@@ -37,6 +37,11 @@ data class AppBlockerWarningScreenConfig(
+@@ -37,6 +37,13 @@ data class AppBlockerWarningScreenConfig(
      /** For app groups, grant access only for the current selected-app session. */
      val isOnOpenConfig: Boolean = false,
      val externalUnlockCondition: ExternalUnlockCondition? = null,
@@ -378,6 +378,8 @@ index 4dca2361..62f096f0 100755
 +    val unlockGapStartMn: Int = 1,
 +    val unlockGapStepMn: Int = 1,
 +    val unlockGapMaxMn: Int = 30,
++    /** Keep the screen on during the wait, and start the wait over if the screen turns off. */
++    val restartWaitWhenScreenOff: Boolean = false,
  )
  
  class WarningMessagesAdapter : TypeAdapter<List<String>>() {
@@ -423,7 +425,7 @@ index 2f8bd95c..c0daeed4 100644
                  }
                  fragment.arguments = intent.extras
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
-index c622b59a..3785aaca 100755
+index c622b59a..e7e24efe 100755
 --- a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
 @@ -22,6 +22,8 @@ import androidx.appcompat.app.AppCompatActivity
@@ -443,18 +445,23 @@ index c622b59a..3785aaca 100755
  import neth.iecal.curbox.utils.DataStoreManager
  import neth.iecal.curbox.utils.FocusGoalProgress
  import java.util.Calendar
-@@ -132,6 +135,8 @@ class WarningActivity : AppCompatActivity() {
+@@ -132,6 +135,11 @@ class WarningActivity : AppCompatActivity() {
      }
  
      private var proceedTimer: CountDownTimer? = null
 +    private var unlockGapTimer: CountDownTimer? = null
++    private var restartWaitWhenScreenOff = false
++    private var isProceedWaitRunning = false
++    private var isProceedWaitInterrupted = false
 +    private var isProceedHiddenByFocusGoal = false
      private var dialog: AlertDialog? = null
  
      private var vibrator: Vibrator? = null
-@@ -193,6 +198,9 @@ class WarningActivity : AppCompatActivity() {
+@@ -192,7 +200,11 @@ class WarningActivity : AppCompatActivity() {
+ 
          externalCondition = warningScreenConfig.externalUnlockCondition
          externalWarningConfig = warningScreenConfig
++        restartWaitWhenScreenOff = warningScreenConfig.restartWaitWhenScreenOff
          val targetId = intent.getStringExtra("result_id") ?: ""
 +        val unlockGapEndsAt = intent.getLongExtra(AppBlocker.EXTRA_UNLOCK_GAP_ENDS_AT, 0L)
 +        val nextUnlockGapMinutes = intent.getLongExtra(AppBlocker.EXTRA_NEXT_UNLOCK_GAP_MN, 0L)
@@ -462,7 +469,16 @@ index c622b59a..3785aaca 100755
          var isProceedLimitExceeded = false
          var timeUntilNextProceedMn = 0L
          var proceedsLeft = -1
-@@ -362,7 +370,37 @@ class WarningActivity : AppCompatActivity() {
+@@ -266,6 +278,8 @@ class WarningActivity : AppCompatActivity() {
+                     }
+ 
+                     override fun onFinish() {
++                        isProceedWaitRunning = false
++                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                         binding.btnProceed.let { button ->
+                             if (!warningScreenConfig.isOnOpenConfig &&
+                                 !warningScreenConfig.isQrUnlockRequirementEnabled &&
+@@ -362,7 +376,37 @@ class WarningActivity : AppCompatActivity() {
                          }
                          binding.proceedSeconds.visibility = View.GONE
                      }
@@ -473,7 +489,7 @@ index c622b59a..3785aaca 100755
 +            if (unlockGapRemaining > 0) {
 +                startUnlockGapCountdown(unlockGapRemaining)
 +            } else {
-+                proceedTimer?.start()
++                startProceedWait()
 +            }
 +            if (nextUnlockGapMinutes > 0) {
 +                binding.unlockGapNext.visibility = View.VISIBLE
@@ -501,7 +517,7 @@ index c622b59a..3785aaca 100755
          }
  
          dialog = MaterialAlertDialogBuilder(this)
-@@ -613,6 +651,87 @@ class WarningActivity : AppCompatActivity() {
+@@ -613,6 +657,115 @@ class WarningActivity : AppCompatActivity() {
          }
      }
  
@@ -521,9 +537,37 @@ index c622b59a..3785aaca 100755
 +
 +            override fun onFinish() {
 +                if (!isProceedHiddenByFocusGoal) binding.btnProceed.visibility = View.VISIBLE
-+                proceedTimer?.start()
++                startProceedWait()
 +            }
 +        }.start()
++    }
++
++    /** Starts the wait before Proceed, from its full length. */
++    private fun startProceedWait() {
++        val timer = proceedTimer ?: return
++        isProceedWaitRunning = true
++        if (restartWaitWhenScreenOff) {
++            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        }
++        timer.start()
++    }
++
++    override fun onStop() {
++        super.onStop()
++        // With this option the wait only counts while the user stays on this screen
++        if (restartWaitWhenScreenOff && isProceedWaitRunning) {
++            proceedTimer?.cancel()
++            isProceedWaitRunning = false
++            isProceedWaitInterrupted = true
++        }
++    }
++
++    override fun onRestart() {
++        super.onRestart()
++        if (isProceedWaitInterrupted) {
++            isProceedWaitInterrupted = false
++            startProceedWait()
++        }
 +    }
 +
 +    private fun showEmergencyUnlockDialog(
@@ -589,7 +633,7 @@ index c622b59a..3785aaca 100755
      private fun setupAdaptiveMathChallenge(questionCount: Int, startingLevel: Int) {
          val challenge = AdaptiveMathChallenge(
              requiredAnswers = questionCount.coerceIn(
-@@ -803,6 +922,7 @@ class WarningActivity : AppCompatActivity() {
+@@ -803,6 +956,7 @@ class WarningActivity : AppCompatActivity() {
  
      private fun restrictFocusGoal(message: String) {
          binding.focusGoalStatus.text = message
@@ -597,7 +641,7 @@ index c622b59a..3785aaca 100755
          binding.btnProceed.visibility = View.GONE
          binding.btnCancel.setText(R.string.okay)
      }
-@@ -874,6 +994,7 @@ class WarningActivity : AppCompatActivity() {
+@@ -874,6 +1028,7 @@ class WarningActivity : AppCompatActivity() {
          super.onDestroy()
          stopNfcUnlockScan()
          proceedTimer?.cancel()
@@ -605,7 +649,7 @@ index c622b59a..3785aaca 100755
          mathRetryTimer?.cancel()
          vibrator?.cancel()
          dialog?.dismiss()
-@@ -883,11 +1004,13 @@ class WarningActivity : AppCompatActivity() {
+@@ -883,11 +1038,13 @@ class WarningActivity : AppCompatActivity() {
          id: String,
          action: String,
          time: Int,
@@ -619,7 +663,7 @@ index c622b59a..3785aaca 100755
          if (onDelivered == null) {
              sendBroadcast(intent)
              return
-@@ -976,5 +1099,6 @@ class WarningActivity : AppCompatActivity() {
+@@ -976,5 +1133,6 @@ class WarningActivity : AppCompatActivity() {
          const val MAX_ADAPTIVE_MATH_LEVEL = 10
          const val MIN_FOCUS_GOAL_MINUTES = 15
          const val MAX_FOCUS_GOAL_MINUTES = 24 * 60
@@ -873,10 +917,10 @@ index 00000000..68386d86
 +    }
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt
-index e31563b1..dd8240d1 100644
+index e31563b1..9ece1d53 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt
-@@ -144,6 +144,20 @@ internal class WarningConfigFormController(
+@@ -144,8 +144,23 @@ internal class WarningConfigFormController(
          )
          updateProceedWindowInput(initialInputValue)
  
@@ -896,8 +940,11 @@ index e31563b1..dd8240d1 100644
 +
          binding.warningMsgEdit.setText(config.message.joinToString(", "))
          binding.switchVibrateBrightness.isChecked = config.vibrateAndIncBrightness
++        binding.switchRestartWaitScreenOff.isChecked = config.restartWaitWhenScreenOff
      }
-@@ -186,6 +200,27 @@ internal class WarningConfigFormController(
+ 
+     fun setupListeners(onSave: () -> Unit) {
+@@ -186,6 +201,27 @@ internal class WarningConfigFormController(
          binding.proceedLimitSwitch.setOnCheckedChangeListener { _, isChecked ->
              binding.proceedLimitContainer.isVisible = isChecked
          }
@@ -925,7 +972,13 @@ index e31563b1..dd8240d1 100644
          binding.switchOnEachOpen.setOnCheckedChangeListener { _, isChecked ->
              val challengeIndex = selectedChallengeIndex()
              if (isChecked && challengeIndex == WarningUnlockSelectionMapper.NO_EFFORT_INDEX) {
-@@ -311,7 +346,11 @@ internal class WarningConfigFormController(
+@@ -306,12 +342,17 @@ internal class WarningConfigFormController(
+             focusGoalRequiredMinutes = numericInputValue(binding.focusGoalMinutesInput).toInt(),
+             proceedDelayInSecs = numericInputValue(binding.proceedDelayInput).toInt(),
+             vibrateAndIncBrightness = binding.switchVibrateBrightness.isChecked,
++            restartWaitWhenScreenOff = binding.switchRestartWaitScreenOff.isChecked,
+             proceedLimitEnabled = binding.proceedLimitSwitch.isChecked,
+             allowedProceeds = numericInputValue(binding.allowedProceedsInput).toInt(),
              proceedsTimeWindowMn = selectedProceedWindowMinutes(),
              isOnOpenConfig = isOnEachOpenEnabled(),
              externalUnlockCondition = if (selectedChallengeIndex() == WarningUnlockSelectionMapper.EFFORT_INDEX &&
@@ -938,7 +991,7 @@ index e31563b1..dd8240d1 100644
          )
      }
  
-@@ -434,6 +473,24 @@ internal class WarningConfigFormController(
+@@ -434,6 +475,24 @@ internal class WarningConfigFormController(
                  binding.focusGoalMinutesSlider,
                  binding.focusGoalMinutesInput,
                  binding.focusGoalMinutesInputLayout
@@ -963,7 +1016,7 @@ index e31563b1..dd8240d1 100644
              )
          )
      }
-@@ -657,6 +714,18 @@ internal class WarningConfigFormController(
+@@ -657,6 +716,18 @@ internal class WarningConfigFormController(
          setNumericInputValue(binding.focusGoalMinutesInput, value)
      }
  
@@ -982,7 +1035,7 @@ index e31563b1..dd8240d1 100644
      private fun unitOptions(): List<String> {
          return listOf(
              fragment.getString(R.string.unit_minutes),
-@@ -688,6 +757,7 @@ internal class WarningConfigFormController(
+@@ -688,6 +759,7 @@ internal class WarningConfigFormController(
          const val MAX_MATH_LEVEL = 10
          const val MIN_FOCUS_MINUTES = 15
          const val MAX_FOCUS_MINUTES = 24 * 60
@@ -1147,7 +1200,7 @@ index e55074c9..8013e719 100644
              gson.toJson(value)
          }.getOrNull()
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-index 9917d6df..bdbbad6b 100755
+index 9917d6df..ce0ae86c 100755
 --- a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 @@ -19,6 +19,7 @@ import neth.iecal.curbox.data.models.ScheduledNotificationsConfig
@@ -1189,10 +1242,11 @@ index 9917d6df..bdbbad6b 100755
      fun changeDelay(old: SettingsChangeDelayConfig, new: SettingsChangeDelayConfig): Boolean {
          // Off or set to no wait means the timer holds nothing, so any change to it passes
          val timeOk = !old.isEnabled || old.delayMinutes <= 0 ||
-@@ -354,6 +373,14 @@ object RestrictionComparator {
+@@ -354,6 +373,15 @@ object RestrictionComparator {
          val dialogHiddenOk = !o.isWarningDialogHidden || n.isWarningDialogHidden
          val proceedDelayOk = n.proceedDelayInSecs >= o.proceedDelayInSecs
          val vibrateOk = !o.vibrateAndIncBrightness || n.vibrateAndIncBrightness
++        val restartWaitOk = !o.restartWaitWhenScreenOff || n.restartWaitWhenScreenOff
 +        val unlockGapOk = when {
 +            o.isUnlockGapEnabled && !n.isUnlockGapEnabled -> false
 +            o.isUnlockGapEnabled && n.isUnlockGapEnabled ->
@@ -1204,12 +1258,12 @@ index 9917d6df..bdbbad6b 100755
          val proceedLimitOk = when {
              o.proceedLimitEnabled && !n.proceedLimitEnabled -> false
              o.proceedLimitEnabled && n.proceedLimitEnabled ->
-@@ -393,7 +420,7 @@ object RestrictionComparator {
+@@ -393,7 +421,7 @@ object RestrictionComparator {
  
          return onEachOpenOk && cooldownOk && dynamicIntervalOk &&
              proceedDisabledOk && dialogHiddenOk &&
 -            proceedDelayOk && vibrateOk && proceedLimitOk && qrOk && nfcOk && typingOk && intentOk &&
-+            proceedDelayOk && vibrateOk && proceedLimitOk && unlockGapOk && qrOk && nfcOk && typingOk && intentOk &&
++            proceedDelayOk && vibrateOk && restartWaitOk && proceedLimitOk && unlockGapOk && qrOk && nfcOk && typingOk && intentOk &&
              adaptiveMathOk && adaptiveMathQuestionCountOk && adaptiveMathStartingLevelOk &&
              focusGoalOk && intentMinLengthOk
      }
@@ -1550,7 +1604,7 @@ index 00000000..4ec94078
 +    </LinearLayout>
 +</androidx.core.widget.NestedScrollView>
 diff --git a/app/src/main/res/layout/fragment_warning_config.xml b/app/src/main/res/layout/fragment_warning_config.xml
-index 55cb2280..90b89ace 100755
+index 55cb2280..12c766fc 100755
 --- a/app/src/main/res/layout/fragment_warning_config.xml
 +++ b/app/src/main/res/layout/fragment_warning_config.xml
 @@ -700,6 +700,106 @@
@@ -1660,11 +1714,33 @@ index 55cb2280..90b89ace 100755
                      <com.google.android.material.switchmaterial.SwitchMaterial
                          android:id="@+id/switch_vibrate_brightness"
                          style="@style/TextAppearance.Material3.TitleSmall"
+@@ -707,6 +807,21 @@
+                         android:layout_height="wrap_content"
+                         android:layout_marginTop="8dp"
+                         android:text="@string/label_vibrate_brightness" />
++
++                    <com.google.android.material.switchmaterial.SwitchMaterial
++                        android:id="@+id/switch_restart_wait_screen_off"
++                        style="@style/TextAppearance.Material3.TitleSmall"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:layout_marginTop="8dp"
++                        android:text="@string/label_restart_wait_screen_off" />
++
++                    <TextView
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:text="@string/summary_restart_wait_screen_off"
++                        android:textAppearance="?attr/textAppearanceBodySmall"
++                        android:textColor="?attr/colorOnSurfaceVariant" />
+                 </LinearLayout>
+             </LinearLayout>
+         </com.google.android.material.card.MaterialCardView>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index b659e326..2688227e 100755
+index b659e326..c70c09b9 100755
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -1116,4 +1116,39 @@
+@@ -1116,4 +1116,41 @@
          <item quantity="one">%d notification waited for this time.</item>
          <item quantity="other">%d notifications waited for this time.</item>
      </plurals>
@@ -1703,6 +1779,8 @@ index b659e326..2688227e 100755
 +    <string name="unlock_gap_emergency_remove">Remove password</string>
 +    <string name="unlock_gap_emergency_per_day">Emergency unlocks per day: %1$d</string>
 +    <string name="unlock_gap_day_end_too_late">Pick a time before noon.</string>
++    <string name="label_restart_wait_screen_off">Restart the wait if the screen turns off</string>
++    <string name="summary_restart_wait_screen_off">Keeps the screen on while you wait. Turning the screen off or leaving starts the wait over.</string>
  </resources>
 -- 
 2.54.0.windows.1
