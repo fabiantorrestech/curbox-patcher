@@ -1,10 +1,11 @@
 # curbox-patcher
 
-Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with four extra patches:
+Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with five extra patches:
 
 - **Grayscale: Curbox only switches off a grayscale filter it switched on itself.** Filters that you or another app (such as GrayScaler+) turn on are left alone. With no grayscale groups, or all groups disabled, Curbox never changes the grayscale setting.
 - **Firefox: links opened from another app are checked right away.** In stock Curbox, a link opened in Firefox from a text or chat showed its first page unblocked, and the block only came on the first tap inside the page.
 - **Unlock waits: a growing wait between app unlocks, plus an emergency password.** After an app group unlock ends, the next unlock waits 1 minute, then 2, then 3 and so on (you pick the numbers per group). The waits start over at your "day end" time, set per weekday. An optional emergency password unlocks right away a few times a day.
+- **Quick browser windows: a blocked browser still opens sign in tabs and web apps.** When an app opens a small browser window (a Custom Tab, for example to sign in to AXS or Facebook) or you open an installed web app, Curbox lets it through. The full browser window stays blocked. Per app group you choose which apps may open these windows: all apps (default), only the ones you pick, or all except the ones you pick.
 - **Memory: frequent blocker restarts no longer crash Curbox.** Android keeps every ended blocker service in memory, so many restarts in a row (for example from automation tools that read the screen, like `uiautomator dump`) ran Curbox out of memory. The blocker process now restarts itself after three of them.
 
 Unofficial build, not made by the Curbox developers. Supports Curbox **7 and later**. The patches are made against Curbox 7; the builds for Curbox 6 stay under Releases.
@@ -94,6 +95,26 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
 - **Stored data:** new settings fields with defaults (old backups still load). The unlock count lives in the blocker service's own preferences, so it survives a service restart. No database change.
 - **Checked on a phone (Pixel 5, debug build):** waits of 1 then 2 minutes, countdown kept after killing the service, on each open waits start on leaving, wrong password refused, emergency unlock during a wait, day end reset, change delay holds a weaker change.
 
+### What the quick browser windows patch changes
+
+- **The problem.** Curbox blocks by app. A sign in tab that AXS, Ticketmaster or Facebook opens runs inside Firefox or Chrome, so it looked like the browser itself. Curbox pressed Home and closed the browser, and the sign in failed. The same happened to apps (like Bose) that flash a browser window for a moment.
+- **Where.** In an app group's editor, a **Quick browser windows** row under **Select apps**. It only shows when the group holds a browser Curbox can read (Chromium browsers such as Chrome and Brave, and Firefox and its forks). It opens a dialog: let quick windows through (on by default, also for existing groups), let installed web apps through (on), and who may open quick windows (all apps, only the apps you pick, or all except the ones you pick; each list is kept).
+- **How Curbox tells the screens apart.** By the window's activity class, listed in `hardcoded/QuickBrowserActivities.kt`:
+
+  | Browser | Full window (blocked) | Quick window | Web app |
+  | --- | --- | --- | --- |
+  | Chromium (Chrome, Brave, ...) | `ChromeTabbedActivity` | `customtabs.CustomTabActivity` | `webapps.WebappActivity` |
+  | Firefox and forks | `fenix.HomeActivity` | `fenix.customtabs.ExternalAppBrowserActivity` | the same screen, started by `WebAppLauncherActivity` |
+
+- **The opener** is the app that was in front before the quick window. Coming back to the window from Home or Recents keeps the first opener.
+- **Going to the full browser** from a quick window ("Open in Firefox") is blocked right then.
+- **A browser starting cold** reports its window late (Firefox: about 1 second). Until then Curbox reads the screen the browser resumed from Android's usage log (Curbox already has usage access), checking every 0.3 seconds. A screen still unknown after 3 seconds, or one not in the table (for example a browser's first run welcome screen), gets the group's normal rules.
+- **Checked on a phone (Nothing A024, Android 17, debug build with all five patches, real Curbox paused):** with "only Calculator may open": Chrome and Firefox tabs from Calculator let through; Firefox tab from Settings and Chrome tab from Clock blocked; Firefox web app (old.reddit.com shortcut) let through; full Firefox and Chrome blocked; quick tab, Home, back through Recents still let through; quick tab to full Chrome blocked. Brave not checked: its first run setup was never finished on that phone, so its tabs opened the welcome screen (blocked, as expected).
+- **Settings change delay:** turning it on, allowing web apps, or letting more apps open quick windows count as weaker changes. Turning it off or narrowing the list applies right away.
+- **Known gaps:** a link tapped in an allowed app opens freely, and its links can be followed inside that window. With two Firefox windows open (a web app and a sign in tab), coming back from Recents may reuse the other one's opener. Blocking the full browser also closes any quick window of that browser (stock Curbox force stops a blocked app).
+- **Stored data:** one new field per app group, `quickBrowser`, with defaults (old backups and synced groups still load). No database change.
+- **Files:** new `QuickBrowserGate.kt` (rules only), `QuickBrowserTracker.kt`, `QuickBrowserConfig.kt`, `QuickBrowserApps.kt`, `QuickBrowserActivities.kt`, `dialog_quick_browser.xml`; small edits to `AppBlocker.kt`, `AppGroup`, `RestrictionComparator.kt`, `CreateAppGroupFragment.kt` and its layout, `strings.xml`. The edits stay clear of the unlock waits patch, so both apply in name order.
+
 ### What the memory fix changes
 
 - **The bug (in Curbox 7 itself, not the other patches).** Android restarts every accessibility service each time a UiAutomation client connects (`uiautomator dump`, test and automation tools). Android's own binder wrapper keeps the ended service in memory, with all of its blockers and trackers. A few hundred restarts ran the blocker process out of memory, and Curbox's crash screen covered the screen.
@@ -124,6 +145,7 @@ scripts/refresh-patch.sh ../curbox-android 7                      # grayscale pa
 scripts/refresh-patch.sh ../curbox-android 7 firefox-url-rescan   # Firefox patch
 scripts/refresh-patch.sh ../curbox-android 7 unlock-gap           # unlock waits patch
 scripts/refresh-patch.sh ../curbox-android 7 service-leak         # memory fix
+scripts/refresh-patch.sh ../curbox-android 7 quick-browser        # quick browser windows
 ```
 
 `7` is the new Curbox release. Run it once for each patch that failed.
@@ -139,6 +161,7 @@ If it stops on a conflict:
 2. Keep Curbox's new code and put the patch's lines back:
    - grayscale: keep the patch's `grayscaleOwner.…` lines in place of the old `grayscaleControl.enableGrayscale/disableGrayscale` calls
    - Firefox: keep the `scheduleUrlRescan(packageName)` call in `onEvent` and the rescan functions
+   - quick browser windows: keep the `quickBrowser.onWindowEvent` / `onForegroundPackage` calls and the `quickBrowserDecision` checks in `AppBlocker.doAppBlockerCheck`, and the `quickBrowser` field on `AppGroup` and `AppGroupEntry`
    - unlock waits: keep the patch's added lines; it mostly adds code next to Curbox's own (new settings fields, `UNLOCK_GAP` and `EMERGENCY_UNLOCK` branches, the gap checks in `AppBlocker` and `WarningActivity`)
 3. Run `git add <file>`, then `git rebase --continue`.
 4. Run the script again with the same arguments.
@@ -205,7 +228,7 @@ Android can't install an app over a copy signed with a different key, so this ha
 
 A Curbox backup is a plain settings file (`curbox-settings-backup`, format version 1). It holds no app signature or package check, so a backup made in one app restores in the other, as long as both are the same Curbox version. Restoring is only offered during onboarding.
 
-The grayscale and Firefox patches add no settings. The unlock waits patch does: each group's waits (on or off, first wait, step, longest wait), the day end times, and the emergency password with its daily count. These are saved in the backup and restore into a patched build. Official Curbox doesn't know them, so it skips them without a warning.
+The grayscale and Firefox patches add no settings. The quick browser windows patch adds one field per app group (`quickBrowser`); official Curbox skips it, and a backup without it restores with quick windows on for all apps. The unlock waits patch adds settings too: each group's waits (on or off, first wait, step, longest wait), the day end times, and the emergency password with its daily count. These are saved in the backup and restore into a patched build. Official Curbox doesn't know them, so it skips them without a warning.
 
 | Backup made in → restored into | Works? |
 | --- | --- |
@@ -225,6 +248,7 @@ What a backup does **not** carry, in either app:
 | Usage history and statistics | ❌ |
 | Accessibility, Shizuku, device admin and other permissions (grant them again) | ❌ |
 | Unlock waits and emergency password settings | ✅ (patched builds only) |
+| Quick browser windows settings per group | ✅ (patched builds only) |
 | The grayscale patch's "Curbox owns the filter" flag (starts fresh, which is the safe default) | ❌ |
 | How many unlocks you had today and the running wait (start fresh) | ❌ |
 
@@ -240,6 +264,8 @@ What a backup does **not** carry, in either app:
 .github/workflows/build.yml   the build (manual + daily)
 patches/firefox-url-rescan.patch   the Firefox patch, from curbox-android branch patch/firefox-url-rescan
 patches/grayscale.patch            the grayscale patch, from curbox-android branch patch/grayscale
+patches/quick-browser.patch        the quick browser windows patch, from curbox-android branch patch/quick-browser
+patches/service-leak.patch         the memory fix, from curbox-android branch patch/service-leak
 patches/unlock-gap.patch           the unlock waits patch, from curbox-android branch patch/unlock-gap
 scripts/refresh-patch.sh           moves one patch onto a new Curbox release and re-exports it
 ```

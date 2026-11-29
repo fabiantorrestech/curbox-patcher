@@ -263,7 +263,7 @@ jobs:
           VERSION_CODE="$(grep -m1 -E '^[[:space:]]*versionCode[[:space:]]*=' curbox/app/build.gradle.kts | tr -dc '0-9')"
           CHANGELOG="curbox/fastlane/metadata/android/en-US/changelogs/${VERSION_CODE}.txt"
           {
-            echo "Curbox $TAG (fdroid) with three patches (patch set $PATCH_SET):"
+            echo "Curbox $TAG (fdroid) with five patches (patch set $PATCH_SET):"
             echo ""
             echo "- Grayscale: Curbox only switches off a grayscale filter it switched on itself, so other"
             echo "  apps (e.g. GrayScaler+) keep control."
@@ -271,6 +271,9 @@ jobs:
             echo "  right away, not only after the first tap on the page."
             echo "- Unlock waits: after each app group unlock, the next one waits longer (1, 2, 3 minutes"
             echo "  and so on), starting over at your day end. Optional emergency password."
+            echo "- Quick browser windows: a blocked browser still opens sign in tabs other apps open, and"
+            echo "  installed web apps. The full browser stays blocked. Choose per group which apps may open them."
+            echo "- Memory: frequent blocker restarts (for example from uiautomator) no longer crash Curbox."
             echo ""
             echo "Upstream: https://github.com/$UPSTREAM/releases/tag/$TAG"
             echo ""
@@ -328,9 +331,9 @@ jobs:
           title="$HUB_NAME $OUT"
           if [ "$COPIED" = "true" ]; then
             # Retry path: this run built nothing, it copied the APK of an existing release.
-            notes="Curbox $UPSTREAM_TAG with the grayscale, Firefox and unlock waits patches. Copied from ${GITHUB_REPOSITORY} release $OUT (published $PUBLISHED_AT) on $(date -u '+%Y-%m-%d %H:%M') UTC."
+            notes="Curbox $UPSTREAM_TAG with the grayscale, Firefox, quick browser windows, memory and unlock waits patches. Copied from ${GITHUB_REPOSITORY} release $OUT (published $PUBLISHED_AT) on $(date -u '+%Y-%m-%d %H:%M') UTC."
           else
-            notes="Built by CI from ${GITHUB_REPOSITORY}@${GITHUB_SHA::7}: Curbox $UPSTREAM_TAG with the grayscale, Firefox and unlock waits patches, on $(date -u '+%Y-%m-%d %H:%M') UTC."
+            notes="Built by CI from ${GITHUB_REPOSITORY}@${GITHUB_SHA::7}: Curbox $UPSTREAM_TAG with the grayscale, Firefox, quick browser windows, memory and unlock waits patches, on $(date -u '+%Y-%m-%d %H:%M') UTC."
           fi
           # The title is set last, so it only names this build once the APK is in place.
           if gh release view "$HUB_RELEASE" --repo "$HUB" > /dev/null 2>&1; then

@@ -1,0 +1,825 @@
+From aacec2dab67a536f589435d77e24a31ce5513de1 Mon Sep 17 00:00:00 2001
+From: fab <46858378+fabiantorrestech@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:00:27 -0600
+Subject: [PATCH] Let blocked browsers open quick windows and web apps
+
+A sign in tab another app opens (Custom Tab) or an installed web app runs
+inside the browser, so an app group that blocks the browser closed it too.
+Each app group now has "Quick browser windows" (on by default): Custom Tabs
+and web app windows pass, the full browser window stays blocked. Per group,
+choose which apps may open quick windows: all, only picked, or all except
+picked. Turning it on, allowing web apps or widening the list are weaker
+changes for the settings change delay.
+
+Screens are told apart by activity class from window events; a browser
+starting cold reports late, so the latest resumed class is read from the
+usage log meanwhile, and an unknown screen gets the normal rules after 3 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../neth/iecal/curbox/blockers/AppBlocker.kt  |  34 +++-
+ .../iecal/curbox/blockers/QuickBrowserGate.kt |  50 +++++
+ .../curbox/blockers/QuickBrowserTracker.kt    | 179 ++++++++++++++++++
+ .../iecal/curbox/data/models/AppBlocker.kt    |   1 +
+ .../curbox/data/models/QuickBrowserConfig.kt  |  41 ++++
+ .../hardcoded/QuickBrowserActivities.kt       |  37 ++++
+ .../appBlocker/CreateAppGroupFragment.kt      | 108 ++++++++++-
+ .../iecal/curbox/utils/QuickBrowserApps.kt    |  28 +++
+ .../curbox/utils/RestrictionComparator.kt     |   1 +
+ .../main/res/layout/dialog_quick_browser.xml  |  82 ++++++++
+ .../res/layout/fragment_create_app_group.xml  |  14 ++
+ app/src/main/res/values/strings.xml           |  13 ++
+ 12 files changed, 584 insertions(+), 4 deletions(-)
+ create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserGate.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserTracker.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/hardcoded/QuickBrowserActivities.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/utils/QuickBrowserApps.kt
+ create mode 100644 app/src/main/res/layout/dialog_quick_browser.xml
+
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+index 1ba0e17b..ae291244 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+@@ -35,6 +35,7 @@ import neth.iecal.curbox.utils.isActivePackage
+ import neth.iecal.curbox.utils.nextChangeAfter
+ import java.util.Calendar
+ import java.util.concurrent.ConcurrentHashMap
++import neth.iecal.curbox.data.models.QuickBrowserConfig
+ 
+ class AppBlocker : BaseBlocker() {
+ 
+@@ -70,7 +71,8 @@ class AppBlocker : BaseBlocker() {
+         val groupId: String,
+         val config: AppGroupConfig,
+         val groupPackages: List<String>,
+-        val warningConfig: AppBlockerWarningScreenConfig
++        val warningConfig: AppBlockerWarningScreenConfig,
++        val quickBrowser: QuickBrowserConfig
+     )
+ 
+     private val blockedAppsList = ConcurrentHashMap<String, MutableList<AppGroupEntry>>()
+@@ -94,6 +96,8 @@ class AppBlocker : BaseBlocker() {
+ 
+     private val ignoredApps = mutableListOf("com.android.systemui")
+ 
++    private val quickBrowser by lazy { QuickBrowserTracker(service) }
++
+     fun doAppBlockerCheck(event: AccessibilityEvent?) {
+         if (event == null || (event.eventType and TARGET_EVENTS_MASK) == 0) return
+ 
+@@ -106,7 +110,9 @@ class AppBlocker : BaseBlocker() {
+             return
+         }
+ 
+-        if (lastPackage == packageName || ignoredApps.contains(packageName)) {
++        // A browser can switch between its full window and a quick window without changing package
++        val isNewBrowserScreen = quickBrowser.onWindowEvent(event, packageName, System.currentTimeMillis())
++        if ((lastPackage == packageName && !isNewBrowserScreen) || ignoredApps.contains(packageName)) {
+             return
+         }
+         if (!service.isActivePackage(packageName)) return
+@@ -114,6 +120,7 @@ class AppBlocker : BaseBlocker() {
+         clearFinishedOnEachOpenSessions(packageName)
+ 
+         val now = System.currentTimeMillis()
++        quickBrowser.onForegroundPackage(packageName, now)
+ 
+         blockedAppsList[packageName]?.let { entries ->
+             for (entry in entries) {
+@@ -132,6 +139,11 @@ class AppBlocker : BaseBlocker() {
+                     }
+                     continue
+                 }
++                when (quickBrowserDecision(entry, packageName, now)) {
++                    QuickBrowserDecision.LET_THROUGH -> continue
++                    QuickBrowserDecision.WAIT -> return
++                    QuickBrowserDecision.APPLY_RULES -> Unit
++                }
+ 
+                 notificationManager.stopTimer()
+                 showWarningScreen(packageName, entry.groupId, entry.warningConfig)
+@@ -152,6 +164,11 @@ class AppBlocker : BaseBlocker() {
+                     }
+                     continue
+                 }
++                when (quickBrowserDecision(entry, packageName, now)) {
++                    QuickBrowserDecision.LET_THROUGH -> continue
++                    QuickBrowserDecision.WAIT -> return
++                    QuickBrowserDecision.APPLY_RULES -> Unit
++                }
+ 
+                 val currentUsage = runBlocking {
+                     usageStats.getForegroundUsageBetween(
+@@ -194,6 +211,16 @@ class AppBlocker : BaseBlocker() {
+         lastPackage = packageName
+     }
+ 
++    /** Whether the group's rules apply to the browser screen in front. A WAIT checks again shortly. */
++    private fun quickBrowserDecision(entry: AppGroupEntry, packageName: String, now: Long): QuickBrowserDecision {
++        val decision = quickBrowser.decide(entry.quickBrowser, packageName, now)
++        if (decision == QuickBrowserDecision.WAIT) {
++            setUpForcedRefreshChecker("quick_browser:$packageName", quickBrowser.nextRecheckAt(now))
++        }
++        Log.d("AppBlocker", "Quick browser $packageName for group ${entry.groupId}: $decision")
++        return decision
++    }
++
+     /**
+      * An on-each-open unlock lasts only while the user stays within that group's selected apps.
+      */
+@@ -260,7 +287,8 @@ class AppBlocker : BaseBlocker() {
+                             group.id,
+                             config,
+                             groupPackages,
+-                            group.warningScreenConfig
++                            group.warningScreenConfig,
++                            group.quickBrowser
+                         )
+                         groupPackages.forEach { pkg ->
+                             newBlockedAppsList.getOrPut(pkg) { mutableListOf() }.add(entry)
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserGate.kt b/app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserGate.kt
+new file mode 100644
+index 00000000..ef8b3e1e
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserGate.kt
+@@ -0,0 +1,50 @@
++package neth.iecal.curbox.blockers
++
++import neth.iecal.curbox.data.models.QuickBrowserConfig
++import neth.iecal.curbox.data.models.QuickBrowserOpenerMode
++
++/** The kind of browser screen in front. */
++enum class BrowserScreen { FULL, QUICK_TAB, WEB_APP }
++
++enum class QuickBrowserDecision {
++    /** Do not block this screen for the group. */
++    LET_THROUGH,
++    /** Apply the group's normal rules. */
++    APPLY_RULES,
++    /** The screen is not known yet. Check again shortly. */
++    WAIT
++}
++
++/** Rules only, no Android code: whether a group's browser block applies to the screen in front. */
++object QuickBrowserGate {
++
++    /**
++     * @param screen the screen in front, or null while it is not known yet
++     * @param opener the app that opened a quick window, or null when unknown
++     * @param isWaitOver true once an unknown screen has had time to report itself
++     */
++    fun decide(
++        config: QuickBrowserConfig,
++        screen: BrowserScreen?,
++        opener: String?,
++        isWaitOver: Boolean
++    ): QuickBrowserDecision {
++        if (!config.isEnabled) return QuickBrowserDecision.APPLY_RULES
++        return when (screen) {
++            null -> if (isWaitOver) QuickBrowserDecision.APPLY_RULES else QuickBrowserDecision.WAIT
++            BrowserScreen.FULL -> QuickBrowserDecision.APPLY_RULES
++            BrowserScreen.WEB_APP ->
++                if (config.allowWebApps) QuickBrowserDecision.LET_THROUGH else QuickBrowserDecision.APPLY_RULES
++            BrowserScreen.QUICK_TAB ->
++                if (isOpenerAllowed(config, opener)) QuickBrowserDecision.LET_THROUGH
++                else QuickBrowserDecision.APPLY_RULES
++        }
++    }
++
++    fun isOpenerAllowed(config: QuickBrowserConfig, opener: String?): Boolean =
++        when (config.openerMode) {
++            QuickBrowserOpenerMode.ALL -> true
++            QuickBrowserOpenerMode.ONLY -> opener != null && opener in config.onlyOpeners
++            QuickBrowserOpenerMode.EXCEPT -> opener == null || opener !in config.exceptOpeners
++        }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserTracker.kt b/app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserTracker.kt
+new file mode 100644
+index 00000000..83e06b12
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserTracker.kt
+@@ -0,0 +1,179 @@
++package neth.iecal.curbox.blockers
++
++import android.app.usage.UsageEvents
++import android.app.usage.UsageStatsManager
++import android.content.Context
++import android.content.Intent
++import android.util.Log
++import android.view.accessibility.AccessibilityEvent
++import neth.iecal.curbox.data.models.QuickBrowserConfig
++import neth.iecal.curbox.hardcoded.FULL_BROWSER_ACTIVITIES
++import neth.iecal.curbox.hardcoded.QUICK_TAB_ACTIVITIES
++import neth.iecal.curbox.hardcoded.QUICK_TAB_OR_WEB_APP_ACTIVITIES
++import neth.iecal.curbox.hardcoded.WEB_APP_ACTIVITIES
++import neth.iecal.curbox.hardcoded.WEB_APP_LAUNCHER_ACTIVITIES
++import neth.iecal.curbox.utils.QuickBrowserApps
++
++/**
++ * Tracks which browser screen is in front (full window, quick window or web app) and which
++ * app opened a quick window. Called from the accessibility thread only.
++ */
++class QuickBrowserTracker(private val context: Context) {
++
++    companion object {
++        /** How long an unknown browser screen may stay unblocked while it reports itself. */
++        const val SCREEN_WAIT_MS = 3_000L
++        /** How often an unknown screen is checked again while waiting. */
++        const val SCREEN_RECHECK_MS = 300L
++        /** A web app launcher seen this recently means the next shared screen is a web app. */
++        private const val WEB_APP_LAUNCH_WINDOW_MS = 3_000L
++        /** How far back the usage log is read for the browser's latest screen. */
++        private const val USAGE_LOOKBACK_MS = 5_000L
++        private const val USAGE_QUERY_INTERVAL_MS = 250L
++    }
++
++    private data class Visit(val screen: BrowserScreen, val opener: String?)
++
++    /** The last screen seen per browser. Kept after leaving, to know a window again on return. */
++    private val visits = HashMap<String, Visit>()
++
++    /** Browsers whose screen was seen since they last came to the front. */
++    private val freshBrowsers = HashSet<String>()
++
++    private val webAppLaunchAt = HashMap<String, Long>()
++
++    private var foregroundPackage = ""
++    private var previousForegroundPackage = ""
++    private var foregroundSince = 0L
++    private var lastUsageQueryAt = 0L
++
++    private val usageStatsManager = context.getSystemService(UsageStatsManager::class.java)
++
++    /** Launchers, which also show Recents. Settings' fallback home screen has a negative priority. */
++    private val homePackages: Set<String> by lazy {
++        context.packageManager
++            .queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
++            .filter { it.priority >= 0 }
++            .map { it.activityInfo.packageName }
++            .toSet()
++    }
++
++    /**
++     * Reads the screen class from a window change. Returns true when the browser's screen
++     * changed, so the caller checks it again even though the package did not change.
++     */
++    fun onWindowEvent(event: AccessibilityEvent, packageName: String, now: Long): Boolean {
++        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return false
++        val activityClass = event.className?.toString() ?: return false
++        return onScreenClass(packageName, activityClass, now)
++    }
++
++    private fun onScreenClass(packageName: String, activityClass: String, at: Long): Boolean {
++        if (activityClass in WEB_APP_LAUNCHER_ACTIVITIES) {
++            webAppLaunchAt[packageName] = at
++            return false
++        }
++        val screen = when (activityClass) {
++            in FULL_BROWSER_ACTIVITIES -> BrowserScreen.FULL
++            in QUICK_TAB_ACTIVITIES -> BrowserScreen.QUICK_TAB
++            in WEB_APP_ACTIVITIES -> BrowserScreen.WEB_APP
++            in QUICK_TAB_OR_WEB_APP_ACTIVITIES ->
++                if (at - (webAppLaunchAt[packageName] ?: 0L) <= WEB_APP_LAUNCH_WINDOW_MS) BrowserScreen.WEB_APP
++                else BrowserScreen.QUICK_TAB
++            // Menus, dialogs and other screens keep the screen already known
++            else -> return false
++        }
++
++        val previous = visits[packageName]
++        val wasFresh = packageName in freshBrowsers
++        val visit = visitFor(packageName, screen, activityClass, previous, wasFresh)
++        visits[packageName] = visit
++        freshBrowsers.add(packageName)
++        return !wasFresh || visit != previous
++    }
++
++    private fun visitFor(
++        packageName: String,
++        screen: BrowserScreen,
++        activityClass: String,
++        previous: Visit?,
++        wasFresh: Boolean
++    ): Visit {
++        if (screen != BrowserScreen.QUICK_TAB) return Visit(screen, null)
++
++        // A link app often passes through the browser's own launch screen first,
++        // so the opener is the app before the browser came to the front.
++        val cameFrom = when {
++            packageName != foregroundPackage -> foregroundPackage
++            wasFresh -> packageName
++            else -> previousForegroundPackage
++        }
++        val isReturning = cameFrom.isEmpty() || cameFrom == packageName || cameFrom in homePackages
++        if (!isReturning) return Visit(BrowserScreen.QUICK_TAB, cameFrom)
++
++        // Back from Home or Recents: the same window as before
++        if (previous != null && previous.screen != BrowserScreen.FULL) return previous
++        // Opened from the home screen with no web app launch seen: an installed web app
++        if (activityClass in QUICK_TAB_OR_WEB_APP_ACTIVITIES) return Visit(BrowserScreen.WEB_APP, null)
++        return Visit(BrowserScreen.QUICK_TAB, null)
++    }
++
++    /** Call for each app that comes to the front. */
++    fun onForegroundPackage(packageName: String, now: Long) {
++        if (packageName == foregroundPackage) return
++        previousForegroundPackage = foregroundPackage
++        foregroundPackage = packageName
++        foregroundSince = now
++        freshBrowsers.retainAll { it == packageName }
++    }
++
++    fun decide(config: QuickBrowserConfig, packageName: String, now: Long): QuickBrowserDecision {
++        if (!config.isEnabled) return QuickBrowserDecision.APPLY_RULES
++        if (!QuickBrowserApps.supportsQuickWindows(context.packageManager, packageName)) {
++            return QuickBrowserDecision.APPLY_RULES
++        }
++        if (packageName !in freshBrowsers) readScreenFromUsageLog(packageName, now)
++        val visit = if (packageName in freshBrowsers) visits[packageName] else null
++        val isWaitOver = packageName != foregroundPackage || now >= waitEndsAt()
++        return QuickBrowserGate.decide(config, visit?.screen, visit?.opener, isWaitOver)
++    }
++
++    /** When to check an unknown screen of the browser in front again. */
++    fun nextRecheckAt(now: Long): Long = minOf(now + SCREEN_RECHECK_MS, waitEndsAt() + 50L)
++
++    private fun waitEndsAt(): Long = foregroundSince + SCREEN_WAIT_MS
++
++    /**
++     * A browser starting cold reports its window late, but Android's usage log already has
++     * the screen it resumed. Curbox has usage access for its usage limits.
++     */
++    @Suppress("DEPRECATION") // MOVE_TO_FOREGROUND is ACTIVITY_RESUMED, which needs API 29
++    private fun readScreenFromUsageLog(packageName: String, now: Long) {
++        if (now - lastUsageQueryAt < USAGE_QUERY_INTERVAL_MS) return
++        lastUsageQueryAt = now
++        val events = try {
++            usageStatsManager?.queryEvents(now - USAGE_LOOKBACK_MS, now + 1L)
++        } catch (e: Exception) {
++            Log.w("QuickBrowserTracker", "Usage log not readable", e)
++            null
++        } ?: return
++
++        var screenClass: String? = null
++        var screenAt = 0L
++        val event = UsageEvents.Event()
++        while (events.hasNextEvent()) {
++            events.getNextEvent(event)
++            if (event.packageName != packageName ||
++                event.eventType != UsageEvents.Event.MOVE_TO_FOREGROUND
++            ) continue
++            val activityClass = event.className ?: continue
++            if (activityClass in WEB_APP_LAUNCHER_ACTIVITIES) {
++                webAppLaunchAt[packageName] = event.timeStamp
++            } else {
++                screenClass = activityClass
++                screenAt = event.timeStamp
++            }
++        }
++        screenClass?.let { onScreenClass(packageName, it, screenAt) }
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt
+index 4708005e..49f4620b 100644
+--- a/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt
+@@ -12,6 +12,7 @@ data class AppGroup(
+     val autoAddNewApps: Boolean = false,
+     // Advanced after every check, so an auto-added app the user removes stays removed.
+     val autoAddCheckedUntilMs: Long = 0L,
++    val quickBrowser: QuickBrowserConfig = QuickBrowserConfig(),
+     // Kept only so settings written by older versions can be migrated.
+     @Deprecated("Use config")
+     val blockingType: AppBlockingType = AppBlockingType.Usage, // "USAGE" or "TIME"
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt
+new file mode 100644
+index 00000000..26805fa0
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt
+@@ -0,0 +1,41 @@
++package neth.iecal.curbox.data.models
++
++/** Which apps may open a quick browser window while the browser is blocked. */
++enum class QuickBrowserOpenerMode { ALL, ONLY, EXCEPT }
++
++/**
++ * Per app group: a blocked browser may still show a quick window that another app opens
++ * (a sign in or a link tab) or an installed web app. The full browser window stays blocked.
++ */
++data class QuickBrowserConfig(
++    val isEnabled: Boolean = true,
++    val allowWebApps: Boolean = true,
++    val openerMode: QuickBrowserOpenerMode = QuickBrowserOpenerMode.ALL,
++    /** The allowed apps when [openerMode] is ONLY. */
++    val onlyOpeners: List<String> = emptyList(),
++    /** The refused apps when [openerMode] is EXCEPT. */
++    val exceptOpeners: List<String> = emptyList(),
++) {
++    /**
++     * True when this config lets through no more than [old] does, so the change is not weaker.
++     * Used by the settings change delay.
++     */
++    fun allowsNoMoreThan(old: QuickBrowserConfig): Boolean {
++        if (!isEnabled) return true
++        if (!old.isEnabled) return false
++        if (allowWebApps && !old.allowWebApps) return false
++        return when (openerMode) {
++            QuickBrowserOpenerMode.ALL -> old.openerMode == QuickBrowserOpenerMode.ALL
++            QuickBrowserOpenerMode.ONLY -> when (old.openerMode) {
++                QuickBrowserOpenerMode.ALL -> true
++                QuickBrowserOpenerMode.ONLY -> old.onlyOpeners.containsAll(onlyOpeners)
++                QuickBrowserOpenerMode.EXCEPT -> onlyOpeners.none { it in old.exceptOpeners }
++            }
++            QuickBrowserOpenerMode.EXCEPT -> when (old.openerMode) {
++                QuickBrowserOpenerMode.ALL -> true
++                QuickBrowserOpenerMode.ONLY -> false
++                QuickBrowserOpenerMode.EXCEPT -> exceptOpeners.containsAll(old.exceptOpeners)
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/hardcoded/QuickBrowserActivities.kt b/app/src/main/java/neth/iecal/curbox/hardcoded/QuickBrowserActivities.kt
+new file mode 100644
+index 00000000..1e017990
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/hardcoded/QuickBrowserActivities.kt
+@@ -0,0 +1,37 @@
++package neth.iecal.curbox.hardcoded
++
++/*
++ * Browser screens, by activity class. Browsers built on the same engine share these names,
++ * so they cover Chrome, Brave, Vivaldi and other Chromium browsers, and Firefox and its forks.
++ */
++
++/** The full browser window, with the address bar and tabs. Also used to tell a browser apart. */
++val FULL_BROWSER_ACTIVITIES = setOf(
++    "org.chromium.chrome.browser.ChromeTabbedActivity",
++    "org.chromium.chrome.browser.ChromeTabbedActivity2",
++    "org.mozilla.fenix.HomeActivity",
++)
++
++/** Quick windows another app opens, for example to sign in (Custom Tabs). */
++val QUICK_TAB_ACTIVITIES = setOf(
++    "org.chromium.chrome.browser.customtabs.CustomTabActivity",
++    "org.chromium.chrome.browser.customtabs.TranslucentCustomTabActivity",
++)
++
++/** Installed web app windows. */
++val WEB_APP_ACTIVITIES = setOf(
++    "org.chromium.chrome.browser.webapps.WebappActivity",
++    "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
++)
++
++/** Firefox shows quick windows and installed web apps in this one screen. */
++val QUICK_TAB_OR_WEB_APP_ACTIVITIES = setOf(
++    "org.mozilla.fenix.customtabs.ExternalAppBrowserActivity",
++)
++
++/** Screens that only start a web app window and then close. */
++val WEB_APP_LAUNCHER_ACTIVITIES = setOf(
++    "mozilla.components.feature.pwa.WebAppLauncherActivity",
++    "org.chromium.chrome.browser.webapps.WebappLauncherActivity",
++    "org.chromium.chrome.browser.webapps.SecureWebAppLauncher",
++)
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
+index c2f53d0c..2c2887d8 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
+@@ -21,8 +21,12 @@ import neth.iecal.curbox.R
+ import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
+ import neth.iecal.curbox.data.models.AppGroup
+ import neth.iecal.curbox.data.models.AppGroupConfig
++import neth.iecal.curbox.data.models.QuickBrowserConfig
++import neth.iecal.curbox.data.models.QuickBrowserOpenerMode
++import neth.iecal.curbox.databinding.DialogQuickBrowserBinding
+ import neth.iecal.curbox.databinding.FragmentCreateAppGroupBinding
+ import neth.iecal.curbox.ui.activity.SelectAppsActivity
++import neth.iecal.curbox.utils.QuickBrowserApps
+ import neth.iecal.curbox.utils.scheduleConflictsWith
+ import java.util.UUID
+ 
+@@ -53,6 +57,24 @@ class CreateAppGroupFragment : Fragment() {
+         }
+     }
+ 
++    private var quickBrowserConfig = QuickBrowserConfig()
++    // The open quick browser dialog, so the app picker result can refresh it
++    private var quickBrowserDialogBinding: DialogQuickBrowserBinding? = null
++
++    private val selectOpenersLauncher = registerForActivityResult(
++        ActivityResultContracts.StartActivityForResult()
++    ) { result ->
++        if (result.resultCode != AppCompatActivity.RESULT_OK) return@registerForActivityResult
++        val apps = result.data?.getStringArrayListExtra("SELECTED_APPS") ?: return@registerForActivityResult
++        quickBrowserConfig = if (quickBrowserConfig.openerMode == QuickBrowserOpenerMode.EXCEPT) {
++            quickBrowserConfig.copy(exceptOpeners = apps.toList())
++        } else {
++            quickBrowserConfig.copy(onlyOpeners = apps.toList())
++        }
++        quickBrowserDialogBinding?.let(::bindQuickBrowserDialog)
++        updateQuickBrowserRow()
++    }
++
+     private var isDeleting = false
+ 
+     override fun onCreateView(
+@@ -87,6 +109,7 @@ class CreateAppGroupFragment : Fragment() {
+                         binding.etGroupName.setText(group.name)
+                         selectedApps = ArrayList(group.selectedPackages)
+                         autoAddNewApps = group.autoAddNewApps
++                        quickBrowserConfig = group.quickBrowser
+                         updateSelectAppsButton()
+ 
+                         binding.btnDeleteGroup.visibility = View.VISIBLE
+@@ -110,6 +133,7 @@ class CreateAppGroupFragment : Fragment() {
+         }
+ 
+         binding.btnSelectApps.setOnClickListener { openAppSelector() }
++        binding.btnQuickBrowser.setOnClickListener { showQuickBrowserDialog() }
+ 
+         binding.btnConfigureSchedule.setOnClickListener { openScheduleEditor() }
+         binding.btnConfigureUsage.setOnClickListener { openUsageEditor() }
+@@ -179,7 +203,8 @@ class CreateAppGroupFragment : Fragment() {
+             autoAddNewApps = autoAddNewApps,
+             autoAddCheckedUntilMs =
+                 if (autoAddNewApps && targetExistingGroup?.autoAddNewApps == true) targetExistingGroup.autoAddCheckedUntilMs
+-                else System.currentTimeMillis()
++                else System.currentTimeMillis(),
++            quickBrowser = quickBrowserConfig
+         )
+ 
+         val conflicts = newGroup.scheduleConflictsWith(viewModel.groups.value)
+@@ -240,6 +265,87 @@ class CreateAppGroupFragment : Fragment() {
+             if (autoAddNewApps) R.string.select_apps_count_plus_new else R.string.select_apps_count,
+             selectedApps.size
+         )
++        updateQuickBrowserRow()
++    }
++
++    /** The row shows only when the group blocks a browser that has quick windows. */
++    private fun updateQuickBrowserRow() {
++        if (_binding == null) return
++        val packageManager = requireContext().packageManager
++        val hasBrowser = selectedApps.any { QuickBrowserApps.supportsQuickWindows(packageManager, it) }
++        binding.btnQuickBrowser.visibility = if (hasBrowser) View.VISIBLE else View.GONE
++        val config = quickBrowserConfig
++        binding.btnQuickBrowser.text = when {
++            !config.isEnabled -> getString(R.string.quick_browser_row_off)
++            config.openerMode == QuickBrowserOpenerMode.ONLY ->
++                getString(R.string.quick_browser_row_only, config.onlyOpeners.size)
++            config.openerMode == QuickBrowserOpenerMode.EXCEPT ->
++                getString(R.string.quick_browser_row_except, config.exceptOpeners.size)
++            else -> getString(R.string.quick_browser_row_all)
++        }
++    }
++
++    private fun showQuickBrowserDialog() {
++        val dialogBinding = DialogQuickBrowserBinding.inflate(layoutInflater)
++        quickBrowserDialogBinding = dialogBinding
++        bindQuickBrowserDialog(dialogBinding)
++
++        dialogBinding.switchQuickWindows.setOnCheckedChangeListener { _, isChecked ->
++            quickBrowserConfig = quickBrowserConfig.copy(isEnabled = isChecked)
++            bindQuickBrowserDialog(dialogBinding)
++        }
++        dialogBinding.switchWebApps.setOnCheckedChangeListener { _, isChecked ->
++            quickBrowserConfig = quickBrowserConfig.copy(allowWebApps = isChecked)
++        }
++        dialogBinding.groupOpenerMode.setOnCheckedChangeListener { _, checkedId ->
++            val mode = when (checkedId) {
++                R.id.opener_only -> QuickBrowserOpenerMode.ONLY
++                R.id.opener_except -> QuickBrowserOpenerMode.EXCEPT
++                else -> QuickBrowserOpenerMode.ALL
++            }
++            quickBrowserConfig = quickBrowserConfig.copy(openerMode = mode)
++            bindQuickBrowserDialog(dialogBinding)
++        }
++        dialogBinding.btnPickOpeners.setOnClickListener { openOpenerSelector() }
++
++        MaterialAlertDialogBuilder(requireContext())
++            .setTitle(R.string.quick_browser_title)
++            .setView(dialogBinding.root)
++            .setPositiveButton(R.string.done, null)
++            .setOnDismissListener {
++                quickBrowserDialogBinding = null
++                updateQuickBrowserRow()
++            }
++            .show()
++    }
++
++    private fun bindQuickBrowserDialog(dialogBinding: DialogQuickBrowserBinding) {
++        val config = quickBrowserConfig
++        dialogBinding.switchQuickWindows.isChecked = config.isEnabled
++        dialogBinding.quickBrowserOptions.visibility = if (config.isEnabled) View.VISIBLE else View.GONE
++        dialogBinding.switchWebApps.isChecked = config.allowWebApps
++        dialogBinding.groupOpenerMode.check(
++            when (config.openerMode) {
++                QuickBrowserOpenerMode.ALL -> R.id.opener_all
++                QuickBrowserOpenerMode.ONLY -> R.id.opener_only
++                QuickBrowserOpenerMode.EXCEPT -> R.id.opener_except
++            }
++        )
++        dialogBinding.btnPickOpeners.visibility =
++            if (config.openerMode == QuickBrowserOpenerMode.ALL) View.GONE else View.VISIBLE
++        dialogBinding.btnPickOpeners.text =
++            getString(R.string.quick_browser_pick_apps, pickedOpeners(config).size)
++    }
++
++    private fun pickedOpeners(config: QuickBrowserConfig): List<String> =
++        if (config.openerMode == QuickBrowserOpenerMode.EXCEPT) config.exceptOpeners else config.onlyOpeners
++
++    private fun openOpenerSelector() {
++        val intent = Intent(requireContext(), SelectAppsActivity::class.java).apply {
++            putStringArrayListExtra("PRE_SELECTED_APPS", ArrayList(pickedOpeners(quickBrowserConfig)))
++            putExtra("ALLOW_CUSTOM_APPS", false)
++        }
++        selectOpenersLauncher.launch(intent)
+     }
+ 
+     private fun openScheduleEditor() {
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/QuickBrowserApps.kt b/app/src/main/java/neth/iecal/curbox/utils/QuickBrowserApps.kt
+new file mode 100644
+index 00000000..86c1afe3
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/utils/QuickBrowserApps.kt
+@@ -0,0 +1,28 @@
++package neth.iecal.curbox.utils
++
++import android.content.ComponentName
++import android.content.pm.PackageManager
++import neth.iecal.curbox.hardcoded.FULL_BROWSER_ACTIVITIES
++
++/** Browsers whose quick windows Curbox can tell apart from the full browser. */
++object QuickBrowserApps {
++
++    private val cache = HashMap<String, Boolean>()
++
++    @Synchronized
++    fun supportsQuickWindows(packageManager: PackageManager, packageName: String): Boolean =
++        cache.getOrPut(packageName) {
++            FULL_BROWSER_ACTIVITIES.any { activityClass ->
++                hasActivity(packageManager, packageName, activityClass)
++            }
++        }
++
++    @Suppress("DEPRECATION")
++    private fun hasActivity(packageManager: PackageManager, packageName: String, activityClass: String): Boolean =
++        try {
++            packageManager.getActivityInfo(ComponentName(packageName, activityClass), 0)
++            true
++        } catch (e: PackageManager.NameNotFoundException) {
++            false
++        }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
+index 9917d6df..bf230822 100755
+--- a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
+@@ -95,6 +95,7 @@ object RestrictionComparator {
+                 n.isActive, n.temporarilyDisabledUntilMs)) return false
+         if (!n.selectedPackages.containsAll(o.selectedPackages)) return false
+         if (o.autoAddNewApps && !n.autoAddNewApps) return false
++        if (!n.quickBrowser.allowsNoMoreThan(o.quickBrowser)) return false
+         if (!warningConfig(o.warningScreenConfig, n.warningScreenConfig)) return false
+         val oldConfig = o.config ?: return false
+         val newConfig = n.config ?: return false
+diff --git a/app/src/main/res/layout/dialog_quick_browser.xml b/app/src/main/res/layout/dialog_quick_browser.xml
+new file mode 100644
+index 00000000..e6c289b6
+--- /dev/null
++++ b/app/src/main/res/layout/dialog_quick_browser.xml
+@@ -0,0 +1,82 @@
++<?xml version="1.0" encoding="utf-8"?>
++<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content">
++
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:orientation="vertical"
++        android:paddingHorizontal="24dp"
++        android:paddingTop="8dp">
++
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:text="@string/quick_browser_summary"
++            android:textAppearance="?attr/textAppearanceBodyMedium"
++            android:textColor="?attr/colorOnSurfaceVariant" />
++
++        <com.google.android.material.materialswitch.MaterialSwitch
++            android:id="@+id/switch_quick_windows"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="16dp"
++            android:text="@string/quick_browser_switch_quick_windows" />
++
++        <LinearLayout
++            android:id="@+id/quick_browser_options"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:orientation="vertical">
++
++            <com.google.android.material.materialswitch.MaterialSwitch
++                android:id="@+id/switch_web_apps"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginTop="8dp"
++                android:text="@string/quick_browser_switch_web_apps" />
++
++            <TextView
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:layout_marginTop="16dp"
++                android:letterSpacing="0.1"
++                android:text="@string/quick_browser_openers_title"
++                android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
++                android:textColor="?attr/colorOnSurfaceVariant" />
++
++            <RadioGroup
++                android:id="@+id/group_opener_mode"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content">
++
++                <RadioButton
++                    android:id="@+id/opener_all"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:text="@string/quick_browser_opener_all" />
++
++                <RadioButton
++                    android:id="@+id/opener_only"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:text="@string/quick_browser_opener_only" />
++
++                <RadioButton
++                    android:id="@+id/opener_except"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:text="@string/quick_browser_opener_except" />
++            </RadioGroup>
++
++            <com.google.android.material.button.MaterialButton
++                android:id="@+id/btn_pick_openers"
++                style="@style/Widget.Material3.Button.TonalButton"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginTop="8dp"
++                android:text="@string/quick_browser_pick_apps" />
++        </LinearLayout>
++    </LinearLayout>
++</ScrollView>
+diff --git a/app/src/main/res/layout/fragment_create_app_group.xml b/app/src/main/res/layout/fragment_create_app_group.xml
+index eb0724fb..5d203e56 100644
+--- a/app/src/main/res/layout/fragment_create_app_group.xml
++++ b/app/src/main/res/layout/fragment_create_app_group.xml
+@@ -89,6 +89,20 @@
+                 app:icon="@drawable/ic_app_blocker_aesthetic"
+                 app:iconTint="?attr/colorPrimary" />
+ 
++            <com.google.android.material.button.MaterialButton
++                android:id="@+id/btn_quick_browser"
++                android:layout_width="match_parent"
++                android:layout_height="60dp"
++                android:layout_marginTop="-16dp"
++                android:layout_marginBottom="24dp"
++                android:text="@string/quick_browser_row_all"
++                android:textColor="?attr/colorOnSurfaceVariant"
++                android:visibility="gone"
++                app:backgroundTint="?attr/colorSurfaceContainer"
++                app:cornerRadius="16dp"
++                app:icon="@drawable/ic_synced_web"
++                app:iconTint="?attr/colorOnSurfaceVariant" />
++
+             <TextView
+                 android:layout_width="wrap_content"
+                 android:layout_height="wrap_content"
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index b659e326..976dfaf4 100755
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -658,6 +658,19 @@
+     <string name="selected_count">Selected: %1$d</string>
+     <string name="select_apps_count">Select Apps (%1$d)</string>
+     <string name="select_apps_count_plus_new">Select Apps (%1$d + new installs)</string>
++    <string name="quick_browser_title">Quick browser windows</string>
++    <string name="quick_browser_summary">Some apps open a small browser window, for example to sign you in or to show a link. Curbox can let these windows through while the full browser stays blocked.</string>
++    <string name="quick_browser_switch_quick_windows">Let quick windows through</string>
++    <string name="quick_browser_switch_web_apps">Let installed web apps through</string>
++    <string name="quick_browser_openers_title">WHO CAN OPEN QUICK WINDOWS</string>
++    <string name="quick_browser_opener_all">All apps</string>
++    <string name="quick_browser_opener_only">Only the apps I pick</string>
++    <string name="quick_browser_opener_except">All apps except the ones I pick</string>
++    <string name="quick_browser_pick_apps">Pick apps (%1$d)</string>
++    <string name="quick_browser_row_off">Quick browser windows: blocked</string>
++    <string name="quick_browser_row_all">Quick browser windows: all apps</string>
++    <string name="quick_browser_row_only">Quick browser windows: %1$d picked apps</string>
++    <string name="quick_browser_row_except">Quick browser windows: all but %1$d apps</string>
+     <string name="auto_add_new_apps">Auto Add apps new apps</string>
+     <string name="group_details_apps">%1$d Apps • %2$s</string>
+     <string name="group_details_keywords_only">%1$d Keywords</string>
+-- 
+2.54.0.windows.1
+
