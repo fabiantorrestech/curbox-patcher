@@ -210,8 +210,31 @@ Stock Curbox 7 has one failing unit test, `ScriptLanguageTest.matchesRegexSuppor
   op read "op://$V/PERSONAL/alias"    | tr -d '\r\n' | gh secret set ALIAS -R $R
   op read "op://$V/PERSONAL/password" | tr -d '\r\n' | gh secret set KEY_STORE_PASSWORD -R $R
   op read "op://$V/PERSONAL/password" | tr -d '\r\n' | gh secret set KEY_PASSWORD -R $R
-  gh secret set APP_HUB_TOKEN -R $R     # paste the token at the prompt
+  op read "op://$V/APP_HUB_TOKEN/credential" | tr -d '\r\n' | gh secret set APP_HUB_TOKEN -R $R
   ```
+
+### Replacing the app hub token
+
+Every app repo that publishes to `android-apps` holds its own copy of the same token, so when it expires, all of them fail (here, the run stops at **Check app hub token** with `Bad credentials (HTTP 401)`).
+
+1. Make a new token on GitHub: **Settings → Developer settings → Fine-grained tokens → Generate new token**.
+   - Name: `android-apps hub`
+   - Expiration: 366 days (put a reminder in your calendar)
+   - Repository access: **Only select repositories** → `android-apps`
+   - Permissions: **Contents: Read and write** (Metadata: read-only is added on its own)
+2. Save it in 1Password: vault "Android Signing", item `APP_HUB_TOKEN` (an **API Credential**, the token in its `credential` field). Replace the old value if the item exists.
+3. On the PC (Git Bash), set it on every app repo without printing it:
+
+   ```bash
+   TOKEN="$(op read "op://Android Signing/APP_HUB_TOKEN/credential" | tr -d '\r\n')"
+   GH_TOKEN="$TOKEN" gh api repos/fabiantorrestech/android-apps --silent && echo ok
+   for r in curbox-patcher PixelWatchNotificationGuru Grayscaler hisense-touch-light SleepyGuy \
+            LockMyPhone-Extended MyCalendarWidget android_shortcut_hub inkOS-Patcher; do
+     printf '%s' "$TOKEN" | gh secret set APP_HUB_TOKEN -R "fabiantorrestech/$r"
+   done; unset TOKEN
+   ```
+
+4. Run this repo's workflow (**release** = the current version, no **force**). It sees that the hub holds an older build and copies the newest release there.
 
 - The app ID stays `neth.iecal.curbox`, so this build replaces official Curbox. Two copies would run two accessibility services that fight each other.
 
