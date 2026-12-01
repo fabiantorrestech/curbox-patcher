@@ -1,5 +1,5 @@
 From aacec2dab67a536f589435d77e24a31ce5513de1 Mon Sep 17 00:00:00 2001
-From: fab <46858378+fabiantorrestech@users.noreply.github.com>
+From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Sun, 29 Nov 2026 16:00:27 -0600
 Subject: [PATCH] Let blocked browsers open quick windows and web apps
 
@@ -121,7 +121,7 @@ index 1ba0e17b..ae291244 100644
 +        if (decision == QuickBrowserDecision.WAIT) {
 +            setUpForcedRefreshChecker("quick_browser:$packageName", quickBrowser.nextRecheckAt(now))
 +        }
-+        Log.d("AppBlocker", "Quick browser $packageName for group ${entry.groupId}: $decision")
++        Log.d("AppBlocker", "Quick browser decision: ${decision.name}")
 +        return decision
 +    }
 +
@@ -356,7 +356,7 @@ index 00000000..83e06b12
 +        val events = try {
 +            usageStatsManager?.queryEvents(now - USAGE_LOOKBACK_MS, now + 1L)
 +        } catch (e: Exception) {
-+            Log.w("QuickBrowserTracker", "Usage log not readable", e)
++            Log.w("QuickBrowserTracker", "Usage log not readable (${e.javaClass.simpleName})")
 +            null
 +        } ?: return
 +

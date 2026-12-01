@@ -1,5 +1,5 @@
 From 1e50179adcb92840e1a2a404860e8765474e7676 Mon Sep 17 00:00:00 2001
-From: fab <faibiantorrestech@gmail.com>
+From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Mon, 16 Nov 2026 01:09:51 -0600
 Subject: [PATCH] fix(app blocker): restart the blocker process after a few
  service restarts

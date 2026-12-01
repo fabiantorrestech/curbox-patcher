@@ -1,5 +1,5 @@
-From 409f95e19db6df68b18ab5db1e7cfac9537e964c Mon Sep 17 00:00:00 2001
-From: fab <faibiantorrestech@gmail.com>
+From 6e479602b66cb865d5cf284b259f4fe163d9ab3a Mon Sep 17 00:00:00 2001
+From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Fri, 13 Nov 2026 23:11:24 -0600
 Subject: [PATCH] fix(website): re-read the browser url bar after a burst of
  events
@@ -13,11 +13,11 @@ system id lookup cannot find Firefox's Compose address bar.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01AeXNKkBfqarSMLZWk676Bs
 ---
- .../curbox/trackers/WebsiteUsageTracker.kt    | 64 +++++++++++++++++++
- 1 file changed, 64 insertions(+)
+ .../curbox/trackers/WebsiteUsageTracker.kt    | 80 +++++++++++++++++--
+ 1 file changed, 72 insertions(+), 8 deletions(-)
 
 diff --git a/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt b/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt
-index dee0285d..22f396df 100644
+index dee0285d..ea1e0aff 100644
 --- a/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt
 +++ b/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt
 @@ -34,6 +34,13 @@ class WebsiteUsageTracker {
@@ -32,29 +32,58 @@ index dee0285d..22f396df 100644
 +        private const val URL_RESCAN_SECOND_DELAY_MS = 1_700L
 +        private const val URL_RESCAN_MAX_NODES = 500
      }
- 
+
      private lateinit var service: BaseBlockingService
 @@ -52,6 +59,7 @@ class WebsiteUsageTracker {
- 
+
      private var settingsJob: Job? = null
      private var recheckJob: Job? = null
 +    private var urlRescanJob: Job? = null
      @Volatile private var destroyed = false
      @Volatile private var trackingEnabled = true
- 
-@@ -162,6 +170,8 @@ class WebsiteUsageTracker {
+
+@@ -117,7 +125,7 @@ class WebsiteUsageTracker {
+     private fun filterOutUrlFromPlainText(inputText: String?): String? {
+         if (inputText.isNullOrBlank()) return null
+
+-        Log.d("website", "filtering url $inputText")
++        Log.d("WebsiteUsageTracker", "Filtering a browser URL")
+         val urlRegex = Regex(
+             pattern = """(?:https?://|www\.)?[^\s<>\"']+""",
+             option = RegexOption.IGNORE_CASE
+@@ -162,11 +170,13 @@ class WebsiteUsageTracker {
              return
          }
- 
+
 +        scheduleUrlRescan(packageName)
 +
          val rootNode = service.rootInActiveWindow ?: return
          val urlBarInfo = URL_BAR_ID_LIST[packageName] ?: return
+
  
-@@ -190,6 +200,59 @@ class WebsiteUsageTracker {
-         }
-     }
- 
+-        Log.d("w source node",event.source.toString())
++        Log.d("WebsiteUsageTracker", "Browser accessibility event received")
+         try {
+             val nodes = AccessibilityHelper.findElementById(
+                 rootNode,
+@@ -175,7 +185,7 @@ class WebsiteUsageTracker {
+                 event.source,
+                 urlBarInfo.displayUrlBarId
+             ) ?: return
+-            Log.d("found node",nodes.toString())
++            Log.d("WebsiteUsageTracker", "Browser URL field found")
+             val text = (nodes.text ?: nodes.contentDescription).toString()
+
+             if (text.isNotEmpty()) {
+@@ -186,10 +196,63 @@ class WebsiteUsageTracker {
+                 }
+             }
+         } catch (e: Exception) {
+-            Log.e("WebsiteUsageTracker", "Failed to find node", e)
++            Log.e("WebsiteUsageTracker", "Failed to find node (${e.javaClass.simpleName})")
++        }
++    }
++
 +    // Each new browser event restarts the wait, so the bar is read after the burst ends.
 +    private fun scheduleUrlRescan(packageName: String) {
 +        if (destroyed) return
@@ -87,10 +116,10 @@ index dee0285d..22f396df 100644
 +        } catch (e: CancellationException) {
 +            throw e
 +        } catch (e: Exception) {
-+            Log.e("WebsiteUsageTracker", "Failed to rescan url bar", e)
-+        }
-+    }
-+
++            Log.e("WebsiteUsageTracker", "Failed to rescan url bar (${e.javaClass.simpleName})")
+         }
+     }
+
 +    // Firefox draws its address bar with Compose, whose tags the system id lookup cannot
 +    // find, so walk the tree from the top. The bar sits near the top, so a small cap is enough.
 +    private fun findNodeByIdInTree(root: AccessibilityNodeInfo, id: String): AccessibilityNodeInfo? {
@@ -110,7 +139,43 @@ index dee0285d..22f396df 100644
 +
      private data class SiteInfo(val domain: String, val urlIdentifier: String)
      private data class HourSlice(val date: String, val hour: Int, val durationMs: Long)
- 
+
+@@ -197,7 +260,7 @@ class WebsiteUsageTracker {
+         if (destroyed) return
+         if (siteInfo.urlIdentifier == currentUrlIdentifier && packageName == currentPackage) return
+
+-        Log.d("saving session", siteInfo.urlIdentifier)
++        Log.d("WebsiteUsageTracker", "Saving a website session")
+         saveSession()
+         currentDomain = siteInfo.domain
+         currentUrlIdentifier = siteInfo.urlIdentifier
+@@ -306,7 +369,7 @@ class WebsiteUsageTracker {
+                 } catch (e: CancellationException) {
+                     throw e
+                 } catch (e: Exception) {
+-                    Log.e("WebsiteUsageTracker", "Failed to save initial website trace", e)
++                    Log.e("WebsiteUsageTracker", "Failed to save initial website trace (${e.javaClass.simpleName})")
+                 }
+             }
+         }
+@@ -347,7 +410,7 @@ class WebsiteUsageTracker {
+                         lastVisited = wallNow
+                     )
+                     websiteStatsDao.insertIfAbsent(entity)
+-                    Log.d("saving session", entity.toString())
++                    Log.d("WebsiteUsageTracker", "Updating a website session")
+                     websiteStatsDao.addTime(
+                         slice.date,
+                         packageName,
+@@ -360,7 +423,7 @@ class WebsiteUsageTracker {
+             } catch (e: CancellationException) {
+                 throw e
+             } catch (e: Exception) {
+-                Log.e("WebsiteUsageTracker", "Failed to save website trace", e)
++                Log.e("WebsiteUsageTracker", "Failed to save website trace (${e.javaClass.simpleName})")
+             }
+         }
+     }
 @@ -370,6 +433,7 @@ class WebsiteUsageTracker {
          destroyed = true
          settingsJob?.cancel()

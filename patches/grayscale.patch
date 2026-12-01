@@ -1,5 +1,5 @@
 From 930d8b1dccab88988c0af867edafa5b43202ce1d Mon Sep 17 00:00:00 2001
-From: fabt <46858378+fabiantorrestech@users.noreply.github.com>
+From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Sun, 8 Nov 2026 19:05:14 -0600
 Subject: [PATCH] fix(grayscale): never switch off a filter Curbox did not
  switch on
@@ -141,7 +141,7 @@ index 00000000..3556622b
 +            // Drops ownership if the filter was switched off while the service was not running.
 +            update { ctx, state -> state.observed(control.isGrayscaleEnabled(ctx)) }
 +        } catch (e: Exception) {
-+            Log.e(TAG, "Failed to attach", e)
++            Log.e(TAG, "Failed to attach (${e.javaClass.simpleName})")
 +            CrashLogger(context).logNonFatalError(e)
 +        }
 +    }
@@ -152,7 +152,7 @@ index 00000000..3556622b
 +        try {
 +            context.contentResolver.unregisterContentObserver(observer)
 +        } catch (e: Exception) {
-+            Log.e(TAG, "Failed to detach", e)
++            Log.e(TAG, "Failed to detach (${e.javaClass.simpleName})")
 +        }
 +        this.context = null
 +        state = null
@@ -189,7 +189,7 @@ index 00000000..3556622b
 +            // The direct WRITE_SECURE_SETTINGS path lands immediately; Shizuku reports via the observer.
 +            update { ctx, s -> s.observed(control.isGrayscaleEnabled(ctx)) }
 +        } catch (e: Exception) {
-+            Log.e(TAG, "Grayscale update failed", e)
++            Log.e(TAG, "Grayscale update failed (${e.javaClass.simpleName})")
 +            CrashLogger(context).logNonFatalError(e)
 +        }
 +    }
