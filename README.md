@@ -1,11 +1,13 @@
 # curbox-patcher
 
-Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with five extra patches:
+Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with seven extra patches:
 
 - **Grayscale: Curbox only switches off a grayscale filter it switched on itself.** Filters that you or another app (such as GrayScaler+) turn on are left alone. With no grayscale groups, or all groups disabled, Curbox never changes the grayscale setting.
 - **Firefox: links opened from another app are checked right away.** In stock Curbox, a link opened in Firefox from a text or chat showed its first page unblocked, and the block only came on the first tap inside the page.
 - **Unlock waits: a growing wait between app unlocks, plus an emergency password.** After an app group unlock ends, the next unlock waits 1 minute, then 2, then 3 and so on (you pick the numbers per group). The waits start over at your "day end" time, set per weekday. An optional emergency password unlocks right away a few times a day. Optionally, the wait before Proceed starts over if the screen turns off, so you can't lock the phone and come back to a ready button.
 - **Quick browser windows: a blocked browser still opens sign in tabs and web apps.** When an app opens a small browser window (a Custom Tab, for example to sign in to AXS or Facebook) or you open an installed web app, Curbox lets it through. The full browser window stays blocked. Per app group you choose which apps may open these windows: all apps (default), only the ones you pick, or all except the ones you pick.
+- **Linked blocks: a block can use other blocks' hours, and an app group can block all apps except a few.** Give a block "Same hours as Work, Night" and it is on whenever any of those blocks is, and follows them when you change their times. App and keyword (website) blocks can use each other's hours. An app group can also block every app except the ones you allow, or except the apps in groups you pick.
+- **Privacy: browsing data stays out of diagnostic logs.** Crash logs and Android log messages keep only the error type and where it happened, not error messages, script output, active intents or the websites you visited.
 - **Memory: frequent blocker restarts no longer crash Curbox.** Android keeps every ended blocker service in memory, so many restarts in a row (for example from automation tools that read the screen, like `uiautomator dump`) ran Curbox out of memory. The blocker process now restarts itself after three of them.
 
 Unofficial build, not made by the Curbox developers. Supports Curbox **7 and later**. The patches are made against Curbox 7; the builds for Curbox 6 stay under Releases.
@@ -116,6 +118,35 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
 - **Stored data:** one new field per app group, `quickBrowser`, with defaults (old backups and synced groups still load). No database change.
 - **Files:** new `QuickBrowserGate.kt` (rules only), `QuickBrowserTracker.kt`, `QuickBrowserConfig.kt`, `QuickBrowserApps.kt`, `QuickBrowserActivities.kt`, `dialog_quick_browser.xml`; small edits to `AppBlocker.kt`, `AppGroup`, `RestrictionComparator.kt`, `CreateAppGroupFragment.kt` and its layout, `strings.xml`. The edits stay clear of the unlock waits patch, so both apply in name order.
 
+### What the linked blocks patch changes
+
+- **Why.** Some apps and sites (Claude, Facebook Marketplace) are useful, but too easy to open on impulse during a block. A lighter block for them should run at the same times as the main block, without setting the times twice and fixing them again every time the main block changes.
+- **Hours row.** In an app group's editor (under **Schedule**) and a keyword group's editor (under **Limits**), the new row reads **Hours: own schedule** or **Same hours as Work, Night**. Tap it to pick blocks: app groups show as "Apps: …", keyword groups as "Websites: …". With several picked, the block is on whenever any of them is. While linked, Active Hours is hidden.
+- **Only the hours are shared.** Each block keeps its own on/off switch, usage limit, unlocks and warning screen. Unlocking or switching off the main block does not open the linked block, and a switched off block still lends its hours.
+- **One level deep.** A block that other blocks use keeps its own schedule, and a linked block can't be picked as a source, so links never chain or loop.
+- **Stored copy of the hours.** A linked block also stores the combined hours in its own schedule, refreshed whenever its group list is saved. If a source is deleted, its last hours keep counting. Official Curbox, restoring a backup from this build, uses this copy.
+- **All apps except.** Under **Apps to block**, **Blocks: all apps except allowed ones** blocks every app with a launcher icon, in every profile, except:
+  - **Allowed apps (n):** the apps you pick.
+  - **Also allow apps in:** the apps of the groups you pick, whether those groups are on or off. Groups in this mode can't be picked.
+  - **Always open:** the home screen, the default phone app, the keyboard, Settings, System UI and Curbox.
+
+  Newly installed apps are blocked right away (the blocker reloads its app list on every install and uninstall). The usage limit counts all blocked apps together.
+- **Settings change delay.** Changes are compared on the hours and apps that actually apply. These count as weaker and wait out the delay:
+  - A linked block's hours get shorter for any reason, including shortening or deleting one of its sources, even a source that is switched off.
+  - Unlinking a block to shorter hours of its own.
+  - Allowing more apps, including adding an app to an allowed group.
+  - Turning "all apps except" off.
+  - Turning it on in a way that lets through an app the group blocked before.
+
+  App and keyword blocks can use each other's hours, so an edit to either list is checked against both.
+- **Stored data:** new fields `scheduleLink` (app and keyword groups) and `allAppsExcept` (app groups), with defaults, so old settings and backups still load. No database change.
+- **Files:** new `LinkedBlocks.kt` (models), `LinkedBlocksResolver.kt` (rules only, unit tested in `LinkedBlocksTest.kt`), `LaunchableApps.kt`, `ScheduleLinkRow.kt`, `AppGroupLinkedBlocks.kt`, `LinkedBlocksUiText.kt`. Small edits to `AppBlocker.kt`, `KeywordBlocker.kt`, `NewAppAutoAdder.kt`, `RestrictionComparator.kt`, `DataStore.kt` (`updateAppGroups`, `updateKeywordBlockerConfig`), `AppScheduleUtils.kt`, both group editors and lists with their view models and layouts, `SelectAppsActivity.kt`, and `strings.xml`. The edits stay clear of the quick browser windows and unlock waits patches, so all patches apply in name order.
+- **Known gaps:**
+  - For "all apps except" groups, the mindful message group usage values and the API's group list still use the group's own app list.
+  - The Quick browser windows row only shows when the group's own app list holds a browser.
+  - The schedule conflict warning skips "all apps except" groups.
+- **Checked:** unit tests and an fdroid build with all seven patches. Not yet checked on a phone.
+
 ### What the memory fix changes
 
 - **The bug (in Curbox 7 itself, not the other patches).** Android restarts every accessibility service each time a UiAutomation client connects (`uiautomator dump`, test and automation tools). Android's own binder wrapper keeps the ended service in memory, with all of its blockers and trackers. A few hundred restarts ran the blocker process out of memory, and Curbox's crash screen covered the screen.
@@ -147,6 +178,8 @@ scripts/refresh-patch.sh ../curbox-android 7 firefox-url-rescan   # Firefox patc
 scripts/refresh-patch.sh ../curbox-android 7 unlock-gap           # unlock waits patch
 scripts/refresh-patch.sh ../curbox-android 7 service-leak         # memory fix
 scripts/refresh-patch.sh ../curbox-android 7 quick-browser        # quick browser windows
+scripts/refresh-patch.sh ../curbox-android 7 linked-blocks        # linked blocks
+scripts/refresh-patch.sh ../curbox-android 7 privacy-logs         # privacy
 ```
 
 `7` is the new Curbox release. Run it once for each patch that failed.
@@ -163,6 +196,7 @@ If it stops on a conflict:
    - grayscale: keep the patch's `grayscaleOwner.…` lines in place of the old `grayscaleControl.enableGrayscale/disableGrayscale` calls
    - Firefox: keep the `scheduleUrlRescan(packageName)` call in `onEvent` and the rescan functions
    - quick browser windows: keep the `quickBrowser.onWindowEvent` / `onForegroundPackage` calls and the `quickBrowserDecision` checks in `AppBlocker.doAppBlockerCheck`, and the `quickBrowser` field on `AppGroup` and `AppGroupEntry`
+   - linked blocks: keep the `LinkedBlocksResolver.resolve(...)` calls where `AppBlocker` and `KeywordBlocker` load their groups, the `linkedGroups` lines in `RestrictionComparator.isSameOrStricter` and `appGroups`, and the `scheduleLink` and `allAppsExcept` fields on `AppGroup` and `KeywordGroup`
    - unlock waits: keep the patch's added lines; it mostly adds code next to Curbox's own (new settings fields, `UNLOCK_GAP` and `EMERGENCY_UNLOCK` branches, the gap checks in `AppBlocker` and `WarningActivity`)
 3. Run `git add <file>`, then `git rebase --continue`.
 4. Run the script again with the same arguments.
@@ -252,12 +286,12 @@ Android can't install an app over a copy signed with a different key, so this ha
 
 A Curbox backup is a plain settings file (`curbox-settings-backup`, format version 1). It holds no app signature or package check, so a backup made in one app restores in the other, as long as both are the same Curbox version. Restoring is only offered during onboarding.
 
-The grayscale and Firefox patches add no settings. The quick browser windows patch adds one field per app group (`quickBrowser`); official Curbox skips it, and a backup without it restores with quick windows on for all apps. The unlock waits patch adds settings too: each group's waits (on or off, first wait, step, longest wait) and "restart the wait if the screen turns off", the day end times, and the emergency password with its daily count. These are saved in the backup and restore into a patched build. Official Curbox doesn't know them, so it skips them without a warning.
+The grayscale and Firefox patches add no settings. The quick browser windows patch adds one field per app group (`quickBrowser`); official Curbox skips it, and a backup without it restores with quick windows on for all apps. The unlock waits patch adds settings too: each group's waits (on or off, first wait, step, longest wait) and "restart the wait if the screen turns off", the day end times, and the emergency password with its daily count. These are saved in the backup and restore into a patched build. Official Curbox doesn't know them, so it skips them without a warning. The linked blocks patch adds `scheduleLink` and `allAppsExcept` per group. Official Curbox skips them too: a linked block keeps the stored copy of its hours as a fixed schedule, and an "all apps except" group blocks only its own app list again.
 
 | Backup made in → restored into | Works? |
 | --- | --- |
 | Official Curbox → patched build (same version) | ✅ |
-| Patched build → official Curbox (same version) | ✅ but the unlock waits, day ends and emergency password are dropped |
+| Patched build → official Curbox (same version) | ✅ but the unlock waits, day ends and emergency password are dropped, linked blocks keep fixed hours, and "all apps except" groups block only their own app list |
 | Patched build → patched build, or official → official | ✅ |
 | Older Curbox → newer Curbox, while both use backup format 1 | ✅ |
 | Backup from before the unlock waits patch → patched build | ✅ waits start off, day ends at 0:00, no emergency password |
@@ -273,6 +307,7 @@ What a backup does **not** carry, in either app:
 | Accessibility, Shizuku, device admin and other permissions (grant them again) | ❌ |
 | Unlock waits and emergency password settings | ✅ (patched builds only) |
 | Quick browser windows settings per group | ✅ (patched builds only) |
+| Linked hours and "all apps except" settings per group | ✅ (patched builds only) |
 | The grayscale patch's "Curbox owns the filter" flag (starts fresh, which is the safe default) | ❌ |
 | How many unlocks you had today and the running wait (start fresh) | ❌ |
 
@@ -288,6 +323,8 @@ What a backup does **not** carry, in either app:
 .github/workflows/build.yml   the build (manual + daily)
 patches/firefox-url-rescan.patch   the Firefox patch, from curbox-android branch patch/firefox-url-rescan
 patches/grayscale.patch            the grayscale patch, from curbox-android branch patch/grayscale
+patches/linked-blocks.patch        the linked blocks patch, from curbox-android branch patch/linked-blocks
+patches/privacy-logs.patch         the privacy patch, from curbox-android branch patch/privacy-logs
 patches/quick-browser.patch        the quick browser windows patch, from curbox-android branch patch/quick-browser
 patches/service-leak.patch         the memory fix, from curbox-android branch patch/service-leak
 patches/unlock-gap.patch           the unlock waits patch, from curbox-android branch patch/unlock-gap
