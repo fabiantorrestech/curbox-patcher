@@ -124,10 +124,12 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
 - **Hours row.** In an app group's editor (under **Schedule**) and a keyword group's editor (under **Limits**), the new row reads **Hours: own schedule** or **Same hours as Work, Night**. Tap it to pick blocks: app groups show as "Apps: …", keyword groups as "Websites: …". With several picked, the block is on whenever any of them is. While linked, Active Hours is hidden.
 - **Only the hours are shared.** Each block keeps its own on/off switch, usage limit, unlocks and warning screen. Unlocking or switching off the main block does not open the linked block, and a switched off block still lends its hours.
 - **One level deep.** A block that other blocks use keeps its own schedule, and a linked block can't be picked as a source, so links never chain or loop.
-- **Stored copy of the hours.** A linked block also stores the combined hours in its own schedule, refreshed whenever its group list is saved. If a source is deleted, its last hours keep counting. Official Curbox, restoring a backup from this build, uses this copy.
+- **Deleted sources.** A linked block remembers each source's hours as of the last save. If a source is deleted, its own last hours keep counting (the hours row shows "a deleted block") and the other sources still follow their live times. Uncheck the deleted block in the picker to drop its hours, which waits out the settings change delay like any shorter hours.
+- **Overnight hours stay whole.** Combining several sources keeps an overnight stretch (22:00 to 02:00) as one interval, so its usage limit isn't reset at midnight.
+- **Stored copy of the hours.** A linked block also stores the combined hours in its own schedule. Saving either list (app or keyword groups) refreshes the copies in both. Official Curbox, restoring a backup from this build, uses this copy.
 - **All apps except.** Under **Apps to block**, **Blocks: all apps except allowed ones** blocks every app with a launcher icon, in every profile, except:
   - **Allowed apps (n):** the apps you pick.
-  - **Also allow apps in:** the apps of the groups you pick, whether those groups are on or off. Groups in this mode can't be picked.
+  - **Also allow apps in:** the apps of the groups you pick, whether those groups are on or off. Groups in this mode can't be picked, and neither can groups that add new apps automatically (otherwise every app you install would be allowed at once).
   - **Always open:** the home screen, the default phone app, the keyboard, Settings, System UI and Curbox.
 
   Newly installed apps are blocked right away (the blocker reloads its app list on every install and uninstall). The usage limit counts all blocked apps together.
@@ -136,15 +138,18 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
   - Unlinking a block to shorter hours of its own.
   - Allowing more apps, including adding an app to an allowed group.
   - Turning "all apps except" off.
-  - Turning it on in a way that lets through an app the group blocked before.
+  - Turning it on in a way that lets through an app the group blocked before, including Curbox, the home screen, phone app, keyboard and apps without a launcher icon.
 
-  App and keyword blocks can use each other's hours, so an edit to either list is checked against both.
+  App and keyword blocks can use each other's hours, so an edit to either list is checked against both, and again with the other list's waiting change applied. That way a change waiting on one side can't be combined with an instant change on the other to skip the delay.
 - **Stored data:** new fields `scheduleLink` (app and keyword groups) and `allAppsExcept` (app groups), with defaults, so old settings and backups still load. No database change.
-- **Files:** new `LinkedBlocks.kt` (models), `LinkedBlocksResolver.kt` (rules only, unit tested in `LinkedBlocksTest.kt`), `LaunchableApps.kt`, `ScheduleLinkRow.kt`, `AppGroupLinkedBlocks.kt`, `LinkedBlocksUiText.kt`. Small edits to `AppBlocker.kt`, `KeywordBlocker.kt`, `NewAppAutoAdder.kt`, `RestrictionComparator.kt`, `DataStore.kt` (`updateAppGroups`, `updateKeywordBlockerConfig`), `AppScheduleUtils.kt`, both group editors and lists with their view models and layouts, `SelectAppsActivity.kt`, and `strings.xml`. The edits stay clear of the quick browser windows and unlock waits patches, so all patches apply in name order.
+- **Files:** new `LinkedBlocks.kt` (models), `LinkedBlocksResolver.kt` (rules only, unit tested in `LinkedBlocksTest.kt`), `LaunchableApps.kt`, `ScheduleLinkRow.kt`, `AppGroupLinkedBlocks.kt`, `LinkedBlocksUiText.kt`. Small edits to `AppBlocker.kt`, `KeywordBlocker.kt`, `NewAppAutoAdder.kt`, `RestrictionComparator.kt`, `DataStore.kt` (`updateAppGroups`, `updateKeywordBlockerConfig`, `withFieldValue`), `AppScheduleUtils.kt`, both group editors and lists with their view models and layouts, `SelectAppsActivity.kt`, and `strings.xml`. The edits stay clear of the quick browser windows and unlock waits patches, so all patches apply in name order.
 - **Known gaps:**
   - For "all apps except" groups, the mindful message group usage values and the API's group list still use the group's own app list.
   - The Quick browser windows row only shows when the group's own app list holds a browser.
   - The schedule conflict warning skips "all apps except" groups.
+  - "All apps except" never blocks an installed app that offers a home screen, or the current phone app or keyboard. Making one of those apps the default gets around the block.
+  - Turning "all apps except" on from a synced device checks only Curbox, Settings and System UI, not this device's home screen, phone and keyboard apps.
+  - A synced device on an older build drops the new fields. That weaker change waits out the settings change delay like any other.
 - **Checked:** unit tests and an fdroid build with all seven patches. Not yet checked on a phone.
 
 ### What the memory fix changes

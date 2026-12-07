@@ -1,4 +1,4 @@
-From d178283d39ecc2bd192f2f23df9c66b07947c88a Mon Sep 17 00:00:00 2001
+From 2f613cf32d2ec20ebd8a51f0dfba8a87d8f31bce Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Mon, 7 Dec 2026 20:41:30 +0000
 Subject: [PATCH] feat(blockers): linked hours between blocks and an all apps
@@ -7,31 +7,31 @@ Subject: [PATCH] feat(blockers): linked hours between blocks and an all apps
 ---
  .../neth/iecal/curbox/blockers/AppBlocker.kt  |  13 +-
  .../iecal/curbox/blockers/KeywordBlocker.kt   |   8 +-
- .../iecal/curbox/blockers/NewAppAutoAdder.kt  |   9 +
+ .../iecal/curbox/blockers/NewAppAutoAdder.kt  |  16 +-
  .../iecal/curbox/data/models/AppBlocker.kt    |   2 +
  .../curbox/data/models/KeywordBlocker.kt      |   1 +
- .../iecal/curbox/data/models/LinkedBlocks.kt  |  36 ++
+ .../iecal/curbox/data/models/LinkedBlocks.kt  |  45 ++
  .../curbox/ui/activity/SelectAppsActivity.kt  |   5 +-
- .../appBlocker/AppBlockerGroupsFragment.kt    |  40 +-
+ .../appBlocker/AppBlockerGroupsFragment.kt    |  46 +-
  .../appBlocker/AppBlockerSettingViewModel.kt  |  19 +-
- .../appBlocker/AppGroupLinkedBlocks.kt        | 164 ++++++++
- .../appBlocker/CreateAppGroupFragment.kt      |  10 +-
+ .../appBlocker/AppGroupLinkedBlocks.kt        | 173 ++++++
+ .../appBlocker/CreateAppGroupFragment.kt      |  12 +-
  .../CreateKeywordGroupFragment.kt             |   9 +
- .../keywordBlocker/KeywordBlockerFragment.kt  |  19 +-
+ .../keywordBlocker/KeywordBlockerFragment.kt  |  25 +-
  .../keywordBlocker/KeywordBlockerViewModel.kt |  10 +-
- .../blockertools/shared/LinkedBlocksUiText.kt |  27 ++
- .../blockertools/shared/ScheduleLinkRow.kt    | 129 +++++++
+ .../blockertools/shared/LinkedBlocksUiText.kt |  27 +
+ .../blockertools/shared/ScheduleLinkRow.kt    | 137 +++++
  .../fragments/main/usage/AppUsageBreakdown.kt |  12 +-
  .../iecal/curbox/utils/AppScheduleUtils.kt    |   4 +-
- .../java/neth/iecal/curbox/utils/DataStore.kt |  13 +-
- .../neth/iecal/curbox/utils/LaunchableApps.kt |  48 +++
- .../curbox/utils/LinkedBlocksResolver.kt      | 201 ++++++++++
- .../curbox/utils/RestrictionComparator.kt     |  44 ++-
- .../res/layout/fragment_create_app_group.xml  |  49 +++
+ .../java/neth/iecal/curbox/utils/DataStore.kt |  21 +-
+ .../neth/iecal/curbox/utils/LaunchableApps.kt |  64 +++
+ .../curbox/utils/LinkedBlocksResolver.kt      | 289 ++++++++++
+ .../curbox/utils/RestrictionComparator.kt     |  71 ++-
+ .../res/layout/fragment_create_app_group.xml  |  49 ++
  .../layout/fragment_create_keyword_group.xml  |  13 +
- app/src/main/res/values/strings.xml           |  22 ++
- .../iecal/curbox/utils/LinkedBlocksTest.kt    | 364 ++++++++++++++++++
- 26 files changed, 1244 insertions(+), 27 deletions(-)
+ app/src/main/res/values/strings.xml           |  24 +
+ .../iecal/curbox/utils/LinkedBlocksTest.kt    | 503 ++++++++++++++++++
+ 26 files changed, 1566 insertions(+), 32 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/data/models/LinkedBlocks.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppGroupLinkedBlocks.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/LinkedBlocksUiText.kt
@@ -95,7 +95,7 @@ index f87c102..3c61247 100644
                  isUnsupportedBrowserBlockingOn = keywordConfig.blockAllExceptSupported
                  browserBlocker.isTurnedOn = isTurnedOn
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/NewAppAutoAdder.kt b/app/src/main/java/neth/iecal/curbox/blockers/NewAppAutoAdder.kt
-index 71165cc..a5b9af0 100644
+index 71165cc..e51794d 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/NewAppAutoAdder.kt
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/NewAppAutoAdder.kt
 @@ -35,9 +35,11 @@ class NewAppAutoAdder(
@@ -110,20 +110,27 @@ index 71165cc..a5b9af0 100644
              val key = "${userManager.getSerialNumberForUser(user)}:$packageName"
              scope.launch(Dispatchers.IO) {
                  mutex.withLock {
-@@ -51,6 +53,13 @@ class NewAppAutoAdder(
-         override fun onPackagesUnavailable(packageNames: Array<out String>, user: UserHandle, replacing: Boolean) = Unit
-     }
- 
+@@ -47,8 +49,18 @@ class NewAppAutoAdder(
+             }
+         }
+         override fun onPackageChanged(packageName: String, user: UserHandle) = Unit
+-        override fun onPackagesAvailable(packageNames: Array<out String>, user: UserHandle, replacing: Boolean) = Unit
+-        override fun onPackagesUnavailable(packageNames: Array<out String>, user: UserHandle, replacing: Boolean) = Unit
++        // Apps on removable storage come and go with it.
++        override fun onPackagesAvailable(packageNames: Array<out String>, user: UserHandle, replacing: Boolean) =
++            refreshAppBlocker()
++        override fun onPackagesUnavailable(packageNames: Array<out String>, user: UserHandle, replacing: Boolean) =
++            refreshAppBlocker()
++    }
++
 +    // "All apps except" groups block every installed app, so their app list follows installs.
 +    private fun refreshAppBlocker() {
 +        context.sendBroadcast(
 +            Intent(AppBlocker.INTENT_ACTION_REFRESH_APP_BLOCKER).setPackage(context.packageName)
 +        )
-+    }
-+
+     }
+ 
      fun start() {
-         launcherApps.registerCallback(callback, Handler(Looper.getMainLooper()))
-         registered = true
 diff --git a/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt
 index 4708005..8f0cee0 100644
 --- a/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt
@@ -151,10 +158,10 @@ index 901f6e5..926b4ce 100644
      @Deprecated("Use config")
 diff --git a/app/src/main/java/neth/iecal/curbox/data/models/LinkedBlocks.kt b/app/src/main/java/neth/iecal/curbox/data/models/LinkedBlocks.kt
 new file mode 100644
-index 0000000..e476eaa
+index 0000000..65f6ecd
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/data/models/LinkedBlocks.kt
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,45 @@
 +package neth.iecal.curbox.data.models
 +
 +/** Points at an app group ([KIND_APP]) or a keyword group ([KIND_KEYWORD]) by id. */
@@ -172,18 +179,27 @@ index 0000000..e476eaa
 + * Makes a group use the active hours of other groups. The group is active whenever any source
 + * is. Only the times are shared: on or off, usage limits and unlocks stay per group.
 + *
-+ * The group's own `config.schedule` keeps a copy of the combined times. It is used when a
-+ * source no longer exists, and by builds that do not know this field.
++ * [lastKnown] keeps each source's hours as of the last save, so a deleted source keeps
++ * counting with its own last hours until it is removed from [sources]. The group's own
++ * `config.schedule` keeps a copy of the combined times for builds that do not know this field.
 + */
 +data class ScheduleLink(
-+    val sources: List<BlockRef> = emptyList()
++    val sources: List<BlockRef> = emptyList(),
++    val lastKnown: List<SourceHours> = emptyList()
 +) {
 +    val isLinked: Boolean get() = sources.isNotEmpty()
 +}
 +
++/** The hours [ref] had the last time its follower was saved. */
++data class SourceHours(
++    val ref: BlockRef = BlockRef(),
++    val schedule: AppTimeConfig = AppTimeConfig()
++)
++
 +/**
 + * Blocks every launchable app except [allowedPackages] and the apps of [allowedGroupIds]
-+ * (app groups, used whether they are on or off). While enabled, the group's
++ * (app groups, used whether they are on or off, but not groups that add new apps by
++ * themselves). While enabled, the group's
 + * `selectedPackages` is ignored and kept for when the mode is turned off.
 + */
 +data class AllAppsExceptConfig(
@@ -208,7 +224,7 @@ index cca944d..500b438 100644
                      settings.grayscaleGroups.forEach { add(it.groupName to it.packages) }
                  }
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt
-index 238314d..99781d1 100644
+index 238314d..fab40f8 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt
 @@ -25,6 +25,9 @@ import kotlinx.coroutines.flow.collectLatest
@@ -221,7 +237,16 @@ index 238314d..99781d1 100644
  import neth.iecal.curbox.ui.activity.FragmentActivity
  import neth.iecal.curbox.utils.TimeTools
  import neth.iecal.curbox.utils.TemporaryDisableDialog
-@@ -87,7 +90,10 @@ class AppBlockerGroupsFragment : Fragment() {
+@@ -84,10 +87,19 @@ class AppBlockerGroupsFragment : Fragment() {
+         
+         viewLifecycleOwner.lifecycleScope.launch {
+             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
++                // Rows name keyword groups too, so rebind them when only those change.
++                launch {
++                    viewModel.keywordGroups.collectLatest {
++                        adapter.notifyItemRangeChanged(0, adapter.itemCount)
++                    }
++                }
                  viewModel.groups.collectLatest { groups ->
                      tvEmptyState.visibility = if (groups.isEmpty()) View.VISIBLE else View.GONE
                      rvGroups.visibility = if (groups.isEmpty()) View.GONE else View.VISIBLE
@@ -233,7 +258,7 @@ index 238314d..99781d1 100644
                  }
              }
          }
-@@ -113,13 +119,31 @@ class AppBlockerGroupsFragment : Fragment() {
+@@ -113,13 +125,31 @@ class AppBlockerGroupsFragment : Fragment() {
              val group = getItem(position)
              holder.tvName.text = group.name
  
@@ -328,10 +353,10 @@ index acd9394..362d779 100644
          viewModelScope.launch {
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppGroupLinkedBlocks.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppGroupLinkedBlocks.kt
 new file mode 100644
-index 0000000..87df2e8
+index 0000000..c465c0b
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppGroupLinkedBlocks.kt
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,173 @@
 +package neth.iecal.curbox.ui.fragments.main.reducers.blockertools.appBlocker
 +
 +import android.content.Intent
@@ -406,6 +431,15 @@ index 0000000..87df2e8
 +        refresh()
 +    }
 +
++    /**
++     * Lets the user change this group's hours: the schedule editor ([openScheduleEditor]), or
++     * the hours picker while the group uses other groups' hours, since its own schedule is
++     * not in use then.
++     */
++    fun editHours(openScheduleEditor: () -> Unit) {
++        if (hours.link.isLinked) hours.showPicker() else openScheduleEditor()
++    }
++
 +    /** [group] with these settings, and with the hours its links give it right now. */
 +    fun applyTo(group: AppGroup): AppGroup {
 +        val (apps, keywords) = groups()
@@ -429,7 +463,8 @@ index 0000000..87df2e8
 +                allAppsExcept.allowedPackages.size
 +            )
 +            val names = groups().first
-+                .filter { it.id in allAppsExcept.allowedGroupIds }
++                .filter { it.id in allAppsExcept.allowedGroupIds && it.id != selfId &&
++                    LinkedBlocksResolver.canBeAllowedGroup(it) }
 +                .map { it.name }
 +            binding.btnAllowedGroups.text = if (names.isEmpty()) {
 +                fragment.getString(R.string.allowed_groups_none)
@@ -460,8 +495,7 @@ index 0000000..87df2e8
 +
 +    private fun showAllowedGroupsPicker() {
 +        val context = fragment.context ?: return
-+        // A group in "all apps except" mode has no app list in use, so it can't be allowed.
-+        val candidates = groups().first.filter { it.id != selfId && !it.allAppsExcept.enabled }
++        val candidates = groups().first.filter { it.id != selfId && LinkedBlocksResolver.canBeAllowedGroup(it) }
 +        if (candidates.isEmpty()) {
 +            MaterialAlertDialogBuilder(context)
 +                .setTitle(R.string.allowed_groups_dialog_title)
@@ -497,7 +531,7 @@ index 0000000..87df2e8
 +    }
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
-index c2f53d0..039c1d9 100644
+index c2f53d0..f8d68e5 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
 @@ -39,6 +39,7 @@ class CreateAppGroupFragment : Fragment() {
@@ -552,6 +586,15 @@ index c2f53d0..039c1d9 100644
          val conflicts = newGroup.scheduleConflictsWith(viewModel.groups.value)
          if (!skipConflictCheck && conflicts.isNotEmpty()) {
              MaterialAlertDialogBuilder(requireContext())
+@@ -191,7 +197,7 @@ class CreateAppGroupFragment : Fragment() {
+                     openAppSelector()
+                 }
+                 .setNeutralButton(R.string.schedule_conflict_edit_schedule) { _, _ ->
+-                    openScheduleEditor()
++                    linkedBlocks.editHours(::openScheduleEditor)
+                 }
+                 .setPositiveButton(R.string.schedule_conflict_keep_both) { _, _ ->
+                     saveGroup(skipConflictCheck = true)
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/CreateKeywordGroupFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/CreateKeywordGroupFragment.kt
 index 023e36e..c84947b 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/CreateKeywordGroupFragment.kt
@@ -611,7 +654,7 @@ index 023e36e..c84947b 100644
      }
  }
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/KeywordBlockerFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/KeywordBlockerFragment.kt
-index fea990c..d314270 100644
+index fea990c..8cfb235 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/KeywordBlockerFragment.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/KeywordBlockerFragment.kt
 @@ -20,7 +20,9 @@ import com.google.android.material.switchmaterial.SwitchMaterial
@@ -624,7 +667,18 @@ index fea990c..d314270 100644
  import neth.iecal.curbox.databinding.FragmentKeywordBlockerBinding
  import neth.iecal.curbox.ui.activity.FragmentActivity
  import neth.iecal.curbox.utils.TimeTools
-@@ -102,7 +104,10 @@ class KeywordBlockerFragment : Fragment() {
+@@ -97,12 +99,21 @@ class KeywordBlockerFragment : Fragment() {
+     }
+ 
+     private fun observeViewModel() {
++        // Rows name app groups too, so rebind them when only those change.
++        viewLifecycleOwner.lifecycleScope.launch {
++            viewModel.appGroups.collectLatest {
++                adapter.notifyItemRangeChanged(0, adapter.itemCount)
++            }
++        }
+         viewLifecycleOwner.lifecycleScope.launch {
+             viewModel.keywordBlockerConfig.collectLatest { config ->
                  val isEmpty = config.keywordGroups.isEmpty()
                  binding.tvEmptyState.visibility = if (isEmpty) View.VISIBLE else View.GONE
                  binding.rvKeywordGroups.visibility = if (isEmpty) View.GONE else View.VISIBLE
@@ -636,7 +690,7 @@ index fea990c..d314270 100644
              }
          }
      }
-@@ -126,8 +131,16 @@ class KeywordBlockerFragment : Fragment() {
+@@ -126,8 +137,16 @@ class KeywordBlockerFragment : Fragment() {
          override fun onBindViewHolder(holder: ViewHolder, position: Int) {
              val group = getItem(position)
              holder.tvName.text = group.name
@@ -726,10 +780,10 @@ index 0000000..965d00d
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/ScheduleLinkRow.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/ScheduleLinkRow.kt
 new file mode 100644
-index 0000000..36e5474
+index 0000000..06900a8
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/ScheduleLinkRow.kt
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,137 @@
 +package neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared
 +
 +import android.view.View
@@ -791,7 +845,9 @@ index 0000000..36e5474
 +    private fun refresh() {
 +        val button = linkButton ?: return
 +        val (apps, keywords) = groups()
-+        val names = LinkedBlocksResolver.sourceNames(link, apps, keywords)
++        val names = LinkedBlocksResolver.sourceNames(link, apps, keywords) +
++            LinkedBlocksResolver.missingSources(link, apps, keywords)
++                .map { fragment.getString(R.string.linked_hours_deleted_source) }
 +        button.text = if (link.isLinked && names.isNotEmpty()) {
 +            fragment.getString(R.string.linked_hours_same_as, names.joinToString(", "))
 +        } else {
@@ -800,7 +856,8 @@ index 0000000..36e5474
 +        scheduleButton?.visibility = if (link.isLinked) View.GONE else View.VISIBLE
 +    }
 +
-+    private fun showPicker() {
++    /** Opens the hours picker. */
++    fun showPicker() {
 +        val context = fragment.context ?: return
 +        val (apps, keywords) = groups()
 +        val self = selfId?.let { BlockRef(selfKind, it) }
@@ -828,7 +885,14 @@ index 0000000..36e5474
 +                .filter { (ref, group) -> pickable(ref, group.scheduleLink.isLinked, group.config != null) }
 +                .map { (ref, group) -> ref to fragment.getString(R.string.linked_hours_kind_websites, group.name) }
 +
-+        if (candidates.isEmpty()) {
++        // Deleted sources still count with their last hours, so they stay listed until they
++        // are unchecked. Unchecking one goes through the settings change delay like any
++        // shorter hours.
++        val deleted = LinkedBlocksResolver.missingSources(link, apps, keywords)
++            .map { ref -> ref to fragment.getString(R.string.linked_hours_kind_deleted) }
++        val choices = candidates + deleted
++
++        if (choices.isEmpty()) {
 +            MaterialAlertDialogBuilder(context)
 +                .setTitle(R.string.linked_hours_dialog_title)
 +                .setMessage(R.string.linked_hours_none_available)
@@ -837,18 +901,16 @@ index 0000000..36e5474
 +            return
 +        }
 +
-+        val shown = candidates.map { it.first }.toSet()
-+        // Sources that are not listed (deleted groups) stay, so their last hours keep counting.
-+        val hidden = link.sources.filter { it !in shown }
-+        val checked = BooleanArray(candidates.size) { candidates[it].first in link.sources }
++        val checked = BooleanArray(choices.size) { choices[it].first in link.sources }
 +        MaterialAlertDialogBuilder(context)
 +            .setTitle(R.string.linked_hours_dialog_title)
-+            .setMultiChoiceItems(candidates.map { it.second }.toTypedArray(), checked) { _, which, isChecked ->
++            .setMultiChoiceItems(choices.map { it.second }.toTypedArray(), checked) { _, which, isChecked ->
 +                checked[which] = isChecked
 +            }
 +            .setPositiveButton(R.string.done) { _, _ ->
-+                val picked = candidates.filterIndexed { index, _ -> checked[index] }.map { it.first }
-+                link = if (picked.isEmpty()) ScheduleLink() else ScheduleLink(picked + hidden)
++                val picked = choices.filterIndexed { index, _ -> checked[index] }.map { it.first }
++                // Keeps the last known hours, which a deleted source still needs.
++                link = if (picked.isEmpty()) ScheduleLink() else link.copy(sources = picked)
 +                refresh()
 +            }
 +            .setNeutralButton(R.string.linked_hours_own_button) { _, _ ->
@@ -909,22 +971,26 @@ index f51c695..68eed03 100644
          val sharedPackages = packages.intersect(
              other.selectedPackages.map(String::trim).filter(String::isNotEmpty).toSet()
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt b/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
-index e55074c..4baf1d7 100644
+index e55074c..ef7e11e 100644
 --- a/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
-@@ -196,7 +196,10 @@ class DataStoreManager(private val context: Context) {
+@@ -196,7 +196,14 @@ class DataStoreManager(private val context: Context) {
      }
  
      suspend fun updateAppGroups(newGroups: List<AppGroup>) {
 -        updateGated(GatedSettingsField.APP_GROUPS) { newGroups }
-+        // Linked groups store a copy of their sources' times (see ScheduleLink).
++        if (newGroups.any { it.allAppsExcept.enabled }) {
++            withContext(Dispatchers.IO) { LaunchableApps.refreshUnblockable(context) }
++        }
++        // Linked groups store a copy of their sources' times (see ScheduleLink). Saving either
++        // kind of group also refreshes the copies of the other kind (see withFieldValue).
 +        updateGated(GatedSettingsField.APP_GROUPS) { settings ->
 +            LinkedBlocksResolver.resolve(newGroups, settings.keywordBlockerConfig.keywordGroups).first
 +        }
      }
  
      // Skips the settings change delay on purpose: it only adds apps, which is stricter.
-@@ -432,7 +435,13 @@ class DataStoreManager(private val context: Context) {
+@@ -432,7 +439,13 @@ class DataStoreManager(private val context: Context) {
      }
  
      suspend fun updateKeywordBlockerConfig(transform: (neth.iecal.curbox.data.models.KeywordBlocker) -> neth.iecal.curbox.data.models.KeywordBlocker) {
@@ -939,12 +1005,30 @@ index e55074c..4baf1d7 100644
      }
  
      suspend fun updateReelCounterState(isActive: Boolean) {
+@@ -761,7 +774,7 @@ class DataStoreManager(private val context: Context) {
+                         valueJson,
+                         object : TypeToken<List<AppGroup>>() {}.type
+                     ).upgradeLegacyAppGroupConfigs(gson)
+-                )
++                ).withResolvedLinks()
+                 GatedSettingsField.AUTO_DND_GROUPS -> settings.copy(
+                     autoDndGroups = gson.fromJson(valueJson, object : TypeToken<List<neth.iecal.curbox.data.models.AutoDndGroup>>() {}.type)
+                 )
+@@ -774,7 +787,7 @@ class DataStoreManager(private val context: Context) {
+                         valueJson,
+                         neth.iecal.curbox.data.models.KeywordBlocker::class.java
+                     ).upgradeLegacyKeywordGroupConfigs(gson)
+-                )
++                ).withResolvedLinks()
+                 GatedSettingsField.REEL_COUNTER -> settings.copy(
+                     isReelCounterOn = gson.fromJson(valueJson, Boolean::class.java)
+                 )
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/LaunchableApps.kt b/app/src/main/java/neth/iecal/curbox/utils/LaunchableApps.kt
 new file mode 100644
-index 0000000..9807157
+index 0000000..bb282f8
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/utils/LaunchableApps.kt
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,64 @@
 +package neth.iecal.curbox.utils
 +
 +import android.content.Context
@@ -977,6 +1061,22 @@ index 0000000..9807157
 +        return launchable - alwaysAllowed(context)
 +    }
 +
++    /**
++     * Installed apps an "all apps except" group would not block on this device, as of the
++     * last [refreshUnblockable] call in this process. The settings change delay reads it to
++     * tell whether turning that mode on would stop blocking an app the group blocked before.
++     */
++    @Volatile
++    var lastUnblockable: Set<String> = emptySet()
++        private set
++
++    fun refreshUnblockable(context: Context) {
++        lastUnblockable = runCatching {
++            val installed = context.packageManager.getInstalledApplications(0).map { it.packageName }.toSet()
++            installed - blockable(context)
++        }.getOrDefault(lastUnblockable)
++    }
++
 +    fun alwaysAllowed(context: Context): Set<String> {
 +        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
 +        val homeApps = runCatching {
@@ -995,19 +1095,25 @@ index 0000000..9807157
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/LinkedBlocksResolver.kt b/app/src/main/java/neth/iecal/curbox/utils/LinkedBlocksResolver.kt
 new file mode 100644
-index 0000000..13d9758
+index 0000000..7b8edc8
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/utils/LinkedBlocksResolver.kt
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,289 @@
 +package neth.iecal.curbox.utils
 +
++import com.google.gson.Gson
++import com.google.gson.reflect.TypeToken
 +import neth.iecal.curbox.data.models.AppGroup
 +import neth.iecal.curbox.data.models.AppTimeConfig
 +import neth.iecal.curbox.data.models.BlockRef
++import neth.iecal.curbox.data.models.KeywordBlocker
 +import neth.iecal.curbox.data.models.KeywordGroup
 +import neth.iecal.curbox.data.models.ScheduleLink
 +import neth.iecal.curbox.data.models.Settings
++import neth.iecal.curbox.data.models.SourceHours
 +import neth.iecal.curbox.data.models.TimeInterval
++import neth.iecal.curbox.data.models.upgradeLegacyAppGroupConfigs
++import neth.iecal.curbox.data.models.upgradeLegacyKeywordGroupConfigs
 +
 +/**
 + * Linked blocks: groups that use other groups' active hours, and app groups that block every
@@ -1016,7 +1122,13 @@ index 0000000..13d9758
 + */
 +object LinkedBlocksResolver {
 +
-+    /** Both group lists, with each linked group's `config.schedule` set to its sources' times. */
++    private const val DAY = 24 * 60
++    private const val WEEK = 7 * DAY
++
++    /**
++     * Both group lists, with each linked group's `config.schedule` set to its sources' times
++     * and its [ScheduleLink.lastKnown] brought up to date.
++     */
 +    fun resolve(
 +        appGroups: List<AppGroup>,
 +        keywordGroups: List<KeywordGroup>
@@ -1029,21 +1141,23 @@ index 0000000..13d9758
 +        val resolvedApps = appGroups.map { group ->
 +            val config = group.config
 +            if (!group.scheduleLink.isLinked || config == null) group
-+            else group.copy(config = config.copy(
-+                schedule = stored.resolve(group.scheduleLink, config.schedule)
-+            ))
++            else group.copy(
++                scheduleLink = stored.refresh(group.scheduleLink),
++                config = config.copy(schedule = stored.resolve(group.scheduleLink, config.schedule))
++            )
 +        }
 +        val resolvedKeywords = keywordGroups.map { group ->
 +            val config = group.config
 +            if (!group.scheduleLink.isLinked || config == null) group
-+            else group.copy(config = config.copy(
-+                schedule = stored.resolve(group.scheduleLink, config.schedule)
-+            ))
++            else group.copy(
++                scheduleLink = stored.refresh(group.scheduleLink),
++                config = config.copy(schedule = stored.resolve(group.scheduleLink, config.schedule))
++            )
 +        }
 +        return resolvedApps to resolvedKeywords
 +    }
 +
-+    /** The schedule [link] resolves to, or [ownSchedule] when no source exists. */
++    /** The schedule [link] resolves to, or [ownSchedule] when it is not linked. */
 +    fun resolveSchedule(
 +        link: ScheduleLink,
 +        ownSchedule: AppTimeConfig,
@@ -1051,18 +1165,33 @@ index 0000000..13d9758
 +        keywordGroups: List<KeywordGroup>
 +    ): AppTimeConfig = StoredSchedules(appGroups, keywordGroups).resolve(link, ownSchedule)
 +
++    /** [link] with the current hours of its sources recorded, for when one is deleted. */
++    fun refreshLink(
++        link: ScheduleLink,
++        appGroups: List<AppGroup>,
++        keywordGroups: List<KeywordGroup>
++    ): ScheduleLink = StoredSchedules(appGroups, keywordGroups).refresh(link)
++
 +    /** The sources [link] points at that still exist, as display names in link order. */
 +    fun sourceNames(
 +        link: ScheduleLink,
 +        appGroups: List<AppGroup>,
 +        keywordGroups: List<KeywordGroup>
-+    ): List<String> = link.sources.mapNotNull { ref ->
++    ): List<String> = link.sources.distinct().mapNotNull { ref -> nameOf(ref, appGroups, keywordGroups) }
++
++    /** The sources [link] points at that no longer exist. */
++    fun missingSources(
++        link: ScheduleLink,
++        appGroups: List<AppGroup>,
++        keywordGroups: List<KeywordGroup>
++    ): List<BlockRef> = link.sources.distinct().filter { ref -> nameOf(ref, appGroups, keywordGroups) == null }
++
++    private fun nameOf(ref: BlockRef, appGroups: List<AppGroup>, keywordGroups: List<KeywordGroup>): String? =
 +        when (ref.kind) {
 +            BlockRef.KIND_APP -> appGroups.find { it.id == ref.id }?.name
 +            BlockRef.KIND_KEYWORD -> keywordGroups.find { it.id == ref.id }?.name
 +            else -> null
 +        }
-+    }
 +
 +    /** Names of the groups that use [ref]'s active hours. */
 +    fun followerNames(
@@ -1074,14 +1203,22 @@ index 0000000..13d9758
 +            keywordGroups.filter { ref in it.scheduleLink.sources }.map { it.name }
 +
 +    /**
++     * Whether an "all apps except" group can allow the apps of [group]. Not a group that is
++     * itself in that mode, since its app list is not in use, and not one that adds newly
++     * installed apps by itself, since that would let every new install through without the
++     * settings change delay.
++     */
++    fun canBeAllowedGroup(group: AppGroup): Boolean =
++        !group.allAppsExcept.enabled && !group.autoAddNewApps
++
++    /**
 +     * Apps an "all apps except" group lets through: its own allowed list plus the apps of its
-+     * allowed groups, whether those groups are on or off. Groups that are themselves in
-+     * "all apps except" mode add nothing, since their app list is not in use.
++     * allowed groups, whether those groups are on or off (see [canBeAllowedGroup]).
 +     */
 +    fun allowedPackages(group: AppGroup, appGroups: List<AppGroup>): Set<String> {
 +        val ids = group.allAppsExcept.allowedGroupIds.toSet()
 +        val fromGroups = appGroups
-+            .filter { it.id in ids && it.id != group.id && !it.allAppsExcept.enabled }
++            .filter { it.id in ids && it.id != group.id && canBeAllowedGroup(it) }
 +            .flatMap { it.selectedPackages }
 +        return (group.allAppsExcept.allowedPackages + fromGroups)
 +            .map(String::trim)
@@ -1091,27 +1228,29 @@ index 0000000..13d9758
 +
 +    /**
 +     * The union of [schedules]: active whenever any of them is. A single schedule is copied as
-+     * it is, so its usage windows stay the same. Several are merged per weekday, with
-+     * overnight intervals split at midnight like the schedule editor does.
++     * it is. Several are laid out on the week and overlapping stretches are merged, so an
++     * overnight interval stays one interval and keeps its usage window.
 +     */
 +    fun union(schedules: List<AppTimeConfig>): AppTimeConfig {
-+        if (schedules.size == 1) return schedules.first().deepCopy()
-+        val minutesByDay = Array(7) { mutableListOf<Pair<Int, Int>>() }
-+        schedules.forEach { schedule ->
++        val distinct = schedules.distinct()
++        if (distinct.size == 1) return distinct.first().deepCopy()
++        val ranges = mutableListOf<Pair<Int, Int>>()
++        distinct.forEach { schedule ->
 +            for (day in 0..6) {
 +                schedule.intervalsFor(day).forEach { interval ->
-+                    val start = (interval.startHour * 60 + interval.startMinute).coerceIn(0, 1440)
-+                    val end = (interval.endHour * 60 + interval.endMinute).coerceIn(0, 1440)
-+                    if (start < end) {
-+                        minutesByDay[day] += start to end
-+                    } else if (start > end) {
-+                        minutesByDay[day] += start to 1440
-+                        if (end > 0) minutesByDay[(day + 1) % 7] += 0 to end
-+                    }
++                    val start = (interval.startHour * 60 + interval.startMinute).coerceIn(0, DAY)
++                    val end = (interval.endHour * 60 + interval.endMinute).coerceIn(0, DAY)
++                    val base = day * DAY
++                    if (start < end) ranges += base + start to base + end
++                    else if (start > end) ranges += base + start to base + DAY + end
 +                }
 +            }
 +        }
-+        val days = minutesByDay.map { ranges -> merge(ranges).map(::toInterval) }
++        val byDay = Array(7) { mutableListOf<TimeInterval>() }
++        mergeOnWeek(ranges).forEach { (start, end) ->
++            toDayIntervals(start, end).forEach { (day, interval) -> byDay[day] += interval }
++        }
++        val days = byDay.map { intervals -> intervals.sortedWith(compareBy({ it.startHour }, { it.startMinute })) }
 +        return if (days.all { it == days.first() }) {
 +            AppTimeConfig(
 +                isEveryday = true,
@@ -1130,23 +1269,53 @@ index 0000000..13d9758
 +        }
 +    }
 +
-+    // Only overlapping ranges merge. Ranges that only touch stay apart, so each keeps its own
-+    // usage window.
-+    private fun merge(ranges: List<Pair<Int, Int>>): List<Pair<Int, Int>> {
++    // Minutes from Sunday 00:00. A range may run past the end of the week into Sunday. Only
++    // overlapping ranges merge: ranges that only touch stay apart, so each keeps its own usage
++    // window.
++    private fun mergeOnWeek(ranges: List<Pair<Int, Int>>): List<Pair<Int, Int>> {
 +        val merged = mutableListOf<Pair<Int, Int>>()
 +        ranges.sortedWith(compareBy({ it.first }, { it.second })).forEach { range ->
 +            val last = merged.lastOrNull()
 +            if (last != null && range.first < last.second) {
 +                merged[merged.lastIndex] = last.first to maxOf(last.second, range.second)
-+            } else if (last == null || range != last) {
++            } else {
 +                merged += range
 +            }
 +        }
++        // The end of the week wraps around to its start.
++        while (merged.size > 1 && merged.last().second - WEEK > merged.first().first) {
++            val first = merged.removeAt(0)
++            val last = merged.last()
++            merged[merged.lastIndex] = last.first to maxOf(last.second, first.second + WEEK)
++        }
++        if (merged.any { it.second - it.first >= WEEK }) return (0..6).map { it * DAY to (it + 1) * DAY }
 +        return merged
 +    }
 +
-+    private fun toInterval(range: Pair<Int, Int>) =
-+        TimeInterval(range.first / 60, range.first % 60, range.second / 60, range.second % 60)
++    // A stretch within one day, or crossing one midnight in under a day, is one interval.
++    // Longer stretches are cut at each midnight.
++    private fun toDayIntervals(start: Int, end: Int): List<Pair<Int, TimeInterval>> {
++        val dayStart = start / DAY * DAY
++        val day = (start / DAY) % 7
++        if (end <= dayStart + DAY) {
++            return listOf(day to toInterval(start - dayStart, end - dayStart))
++        }
++        if (end - start < DAY && end % DAY != 0) {
++            return listOf(day to toInterval(start - dayStart, end % DAY))
++        }
++        val pieces = mutableListOf<Pair<Int, TimeInterval>>()
++        var pieceStart = start
++        while (pieceStart < end) {
++            val pieceDayStart = pieceStart / DAY * DAY
++            val pieceEnd = minOf(end, pieceDayStart + DAY)
++            pieces += (pieceStart / DAY) % 7 to toInterval(pieceStart - pieceDayStart, pieceEnd - pieceDayStart)
++            pieceStart = pieceEnd
++        }
++        return pieces
++    }
++
++    private fun toInterval(start: Int, end: Int) =
++        TimeInterval(start / 60, start % 60, end / 60, end % 60)
 +
 +    private fun AppTimeConfig.intervalsFor(day: Int): List<TimeInterval> =
 +        if (isEveryday) everydayIntervals else dailyIntervals[day].orEmpty()
@@ -1170,20 +1339,27 @@ index 0000000..13d9758
 +        private val apps = appGroups.associateBy { it.id }
 +        private val keywords = keywordGroups.associateBy { it.id }
 +
++        private fun scheduleOf(ref: BlockRef): AppTimeConfig? = when (ref.kind) {
++            BlockRef.KIND_APP -> apps[ref.id]?.config?.schedule
++            BlockRef.KIND_KEYWORD -> keywords[ref.id]?.config?.schedule
++            else -> null
++        }
++
++        // A deleted source counts with its last known hours, so deleting it never shortens
++        // this group's hours. A link saved without them falls back to the stored copy.
++        private fun hoursOf(ref: BlockRef, link: ScheduleLink): AppTimeConfig? =
++            scheduleOf(ref) ?: link.lastKnown.lastOrNull { it.ref == ref }?.schedule
++
 +        fun resolve(link: ScheduleLink, ownSchedule: AppTimeConfig): AppTimeConfig {
 +            if (!link.isLinked) return ownSchedule
-+            val found = link.sources.distinct().mapNotNull { ref ->
-+                when (ref.kind) {
-+                    BlockRef.KIND_APP -> apps[ref.id]?.config?.schedule
-+                    BlockRef.KIND_KEYWORD -> keywords[ref.id]?.config?.schedule
-+                    else -> null
-+                }
-+            }
-+            if (found.isEmpty()) return ownSchedule
-+            val anyMissing = found.size < link.sources.distinct().size
-+            // A deleted source leaves its last known times in the stored copy, so removing a
-+            // source never shortens this group's hours.
-+            return union(if (anyMissing) found + ownSchedule else found)
++            return union(link.sources.distinct().map { ref -> hoursOf(ref, link) ?: ownSchedule })
++        }
++
++        fun refresh(link: ScheduleLink): ScheduleLink {
++            if (!link.isLinked) return if (link.lastKnown.isEmpty()) link else ScheduleLink()
++            return link.copy(lastKnown = link.sources.distinct().mapNotNull { ref ->
++                hoursOf(ref, link)?.let { SourceHours(ref, it.deepCopy()) }
++            })
 +        }
 +    }
 +}
@@ -1200,8 +1376,20 @@ index 0000000..13d9758
 +        keywordBlockerConfig = keywordBlockerConfig.copy(keywordGroups = keywords)
 +    )
 +}
++
++/** These settings with the app groups of a stored APP_GROUPS value. */
++fun Settings.withAppGroupsJson(json: String, gson: Gson): Settings = copy(
++    blockedAppGroups = gson.fromJson<List<AppGroup>>(json, object : TypeToken<List<AppGroup>>() {}.type)
++        .upgradeLegacyAppGroupConfigs(gson)
++)
++
++/** These settings with the keyword blocker of a stored KEYWORD_BLOCKER value. */
++fun Settings.withKeywordBlockerJson(json: String, gson: Gson): Settings = copy(
++    keywordBlockerConfig = gson.fromJson(json, KeywordBlocker::class.java)
++        .upgradeLegacyKeywordGroupConfigs(gson)
++)
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-index 9917d6d..073035b 100755
+index 9917d6d..472048d 100755
 --- a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 @@ -40,13 +40,13 @@ object RestrictionComparator {
@@ -1220,16 +1408,30 @@ index 9917d6d..073035b 100755
                  GatedSettingsField.REEL_COUNTER ->
                      !current.isReelCounterOn || proposed.isReelCounterOn
                  GatedSettingsField.GRAYSCALE_GROUPS ->
-@@ -83,11 +83,49 @@ object RestrictionComparator {
+@@ -83,11 +83,76 @@ object RestrictionComparator {
          return timeOk && tamperGateOk
      }
  
 +    /**
 +     * App groups and keyword groups are compared with linked schedules resolved, and both
 +     * kinds are checked whichever was edited: a linked group can follow a group of the other
-+     * kind, so changing one can weaken the other.
++     * kind, so changing one can weaken the other. For the same reason the check is repeated
++     * with the other kind's pending change applied, so a change waiting on one side can't be
++     * combined with an instant change on the other to skip the delay.
 +     */
 +    private fun linkedGroups(current: Settings, proposed: Settings, appGroupsFirst: Boolean): Boolean {
++        if (!linkedGroupsNow(current, proposed, appGroupsFirst)) return false
++        val other = if (appGroupsFirst) GatedSettingsField.KEYWORD_BLOCKER else GatedSettingsField.APP_GROUPS
++        val pending = current.settingsChangeDelayConfig2.pendingChanges
++            .lastOrNull { it.field == other.name } ?: return true
++        return linkedGroupsNow(
++            withPendingValue(current, other, pending.newValueJson),
++            withPendingValue(proposed, other, pending.newValueJson),
++            appGroupsFirst
++        )
++    }
++
++    private fun linkedGroupsNow(current: Settings, proposed: Settings, appGroupsFirst: Boolean): Boolean {
 +        val c = current.withResolvedLinks()
 +        val p = proposed.withResolvedLinks()
 +        val appsOk = { c.blockedAppGroups == p.blockedAppGroups ||
@@ -1238,6 +1440,13 @@ index 9917d6d..073035b 100755
 +            keywordBlocker(c.keywordBlockerConfig, p.keywordBlockerConfig) }
 +        return if (appGroupsFirst) appsOk() && keywordsOk() else keywordsOk() && appsOk()
 +    }
++
++    private fun withPendingValue(settings: Settings, field: GatedSettingsField, json: String): Settings =
++        when (field) {
++            GatedSettingsField.APP_GROUPS -> settings.withAppGroupsJson(json, gson)
++            GatedSettingsField.KEYWORD_BLOCKER -> settings.withKeywordBlockerJson(json, gson)
++            else -> settings
++        }
 +
      fun appGroups(old: List<AppGroup>, new: List<AppGroup>): Boolean {
          return old.filter { it.isActive || it.temporarilyDisabledUntilMs > 0L }.all { o ->
@@ -1264,7 +1473,13 @@ index 9917d6d..073035b 100755
 +        val stillBlocked = if (oldMode) {
 +            newAllowed.all { it in LinkedBlocksResolver.allowedPackages(o, oldGroups) }
 +        } else {
-+            o.selectedPackages.none { it.trim() in newAllowed || it.trim() in LaunchableApps.ALWAYS_ALLOWED }
++            // The mode never blocks Curbox, the home screen, dialer, keyboard or apps without a
++            // launcher icon, so an old app among those would stop being blocked.
++            o.selectedPackages.map(String::trim).none {
++                it in newAllowed || it in LaunchableApps.ALWAYS_ALLOWED ||
++                    it == neth.iecal.curbox.BuildConfig.APPLICATION_ID ||
++                    it in LaunchableApps.lastUnblockable
++            }
          }
 +        if (!stillBlocked) return null
 +        return o to n.copy(selectedPackages = o.selectedPackages, autoAddNewApps = o.autoAddNewApps)
@@ -1363,10 +1578,10 @@ index 1515112..d3c4196 100644
                  android:id="@+id/btn_configure_schedule"
                  android:layout_width="match_parent"
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index b659e32..0ad7bf5 100755
+index b659e32..740f3c9 100755
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -132,6 +132,28 @@
+@@ -132,6 +132,30 @@
      <string name="configure_group_usage">Usage Limit during active hours</string>
      <string name="configure_reel_count_limit">Configure reel count limit</string>
      <string name="schedule_section_title">SCHEDULE</string>
@@ -1377,6 +1592,8 @@ index b659e32..0ad7bf5 100755
 +    <string name="linked_hours_own_button">Own schedule</string>
 +    <string name="linked_hours_kind_apps">Apps: %1$s</string>
 +    <string name="linked_hours_kind_websites">Websites: %1$s</string>
++    <string name="linked_hours_kind_deleted">Deleted block (still uses its last hours)</string>
++    <string name="linked_hours_deleted_source">a deleted block</string>
 +    <string name="linked_hours_none_available">There is no other block to pick yet. Blocks that already use another block\'s hours can\'t be picked.</string>
 +    <string name="linked_hours_has_followers">%1$s use this block\'s hours, so it keeps its own schedule. A block can\'t share its hours and use another block\'s hours at the same time.</string>
 +    <string name="block_mode_selected">Blocks: the apps you pick</string>
@@ -1389,7 +1606,7 @@ index b659e32..0ad7bf5 100755
 +    <string name="allowed_groups_none">Also allow apps in: no groups</string>
 +    <string name="allowed_groups_some">Also allow apps in: %1$s</string>
 +    <string name="allowed_groups_dialog_title">Also allow the apps in</string>
-+    <string name="allowed_groups_none_available">There is no other app group to pick yet.</string>
++    <string name="allowed_groups_none_available">There is no app group to pick yet. Groups that add new apps automatically can\'t be picked, since every app you install would then be allowed.</string>
 +    <string name="group_details_all_except">All apps except %1$d • %2$s</string>
 +    <string name="group_details_all_except_only">All apps except %1$d</string>
      <string name="schedule_mode_title">Active hours</string>
@@ -1397,13 +1614,14 @@ index b659e32..0ad7bf5 100755
      <string name="schedule_mode_daily">Daily</string>
 diff --git a/app/src/test/java/neth/iecal/curbox/utils/LinkedBlocksTest.kt b/app/src/test/java/neth/iecal/curbox/utils/LinkedBlocksTest.kt
 new file mode 100644
-index 0000000..35c863e
+index 0000000..fb2019e
 --- /dev/null
 +++ b/app/src/test/java/neth/iecal/curbox/utils/LinkedBlocksTest.kt
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,503 @@
 +package neth.iecal.curbox.utils
 +
 +import com.google.gson.Gson
++import neth.iecal.curbox.BuildConfig
 +import neth.iecal.curbox.data.models.AllAppsExceptConfig
 +import neth.iecal.curbox.data.models.AppGroup
 +import neth.iecal.curbox.data.models.AppGroupConfig
@@ -1413,6 +1631,7 @@ index 0000000..35c863e
 +import neth.iecal.curbox.data.models.GatedSettingsField
 +import neth.iecal.curbox.data.models.KeywordBlocker
 +import neth.iecal.curbox.data.models.KeywordGroup
++import neth.iecal.curbox.data.models.PendingSettingsChange
 +import neth.iecal.curbox.data.models.ScheduleLink
 +import neth.iecal.curbox.data.models.ScheduledUsageConfig
 +import neth.iecal.curbox.data.models.Settings
@@ -1465,13 +1684,35 @@ index 0000000..35c863e
 +    }
 +
 +    @Test
-+    fun overnightHoursAreSplitAtMidnight() {
++    fun overnightHoursStayOneInterval() {
 +        val night = AppTimeConfig(isEveryday = true, everydayIntervals = mutableListOf(TimeInterval(22, 0, 2, 0)))
 +        val union = LinkedBlocksResolver.union(listOf(night, everyday(1, 3)))
-+        assertEquals(
-+            listOf(TimeInterval(0, 0, 3, 0), TimeInterval(22, 0, 24, 0)),
-+            union.everydayIntervals
++        assertEquals(listOf(TimeInterval(22, 0, 3, 0)), union.everydayIntervals)
++        val withDaytime = LinkedBlocksResolver.union(listOf(night, everyday(9, 17)))
++        assertEquals(listOf(TimeInterval(9, 0, 17, 0), TimeInterval(22, 0, 2, 0)), withDaytime.everydayIntervals)
++    }
++
++    @Test
++    fun saturdayNightRunsIntoSunday() {
++        val saturdayNight = AppTimeConfig(
++            isEveryday = false,
++            everydayIntervals = mutableListOf(),
++            dailyIntervals = mutableMapOf(6 to mutableListOf(TimeInterval(22, 0, 2, 0)))
 +        )
++        val sundayMorning = AppTimeConfig(
++            isEveryday = false,
++            everydayIntervals = mutableListOf(),
++            dailyIntervals = mutableMapOf(0 to mutableListOf(TimeInterval(1, 0, 3, 0)))
++        )
++        val union = LinkedBlocksResolver.union(listOf(saturdayNight, sundayMorning))
++        assertFalse(union.isEveryday)
++        assertEquals(mapOf(6 to listOf(TimeInterval(22, 0, 3, 0))), union.dailyIntervals)
++    }
++
++    @Test
++    fun hoursCoveringTheWholeWeekAreAllDay() {
++        val night = AppTimeConfig(isEveryday = true, everydayIntervals = mutableListOf(TimeInterval(22, 0, 2, 0)))
++        assertEquals(everyday(0, 24), LinkedBlocksResolver.union(listOf(everyday(0, 24), night)))
 +    }
 +
 +    @Test
@@ -1503,6 +1744,24 @@ index 0000000..35c863e
 +        ))
 +        val resolved = settings.withResolvedLinks().blockedAppGroups.single()
 +        assertEquals(everyday(18, 20), resolved.config!!.schedule)
++    }
++
++    @Test
++    fun aDeletedSourceKeepsOnlyItsOwnLastHours() {
++        val saved = Settings(blockedAppGroups = listOf(
++            app("work", everyday(9, 12)),
++            app("side", everyday(14, 15)),
++            app("claude", everyday(0, 1), link = listOf(appRef("work"), appRef("side")))
++        )).withResolvedLinks()
++        // side is deleted, then work gets shorter: claude follows work and keeps side's hours.
++        val later = saved.copy(blockedAppGroups = saved.blockedAppGroups
++            .filter { it.id != "side" }
++            .map { if (it.id == "work") app("work", everyday(10, 12)) else it })
++        val resolved = later.withResolvedLinks().blockedAppGroups.first { it.id == "claude" }
++        assertEquals(
++            listOf(TimeInterval(10, 0, 12, 0), TimeInterval(14, 0, 15, 0)),
++            resolved.config!!.schedule.everydayIntervals
++        )
 +    }
 +
 +    @Test
@@ -1640,6 +1899,74 @@ index 0000000..35c863e
 +    }
 +
 +    @Test
++    fun deletingASourceKeepsItsHoursSoItApplies() {
++        val current = Settings(blockedAppGroups = listOf(
++            app("work", everyday(9, 17), active = false),
++            app("claude", everyday(1, 2), link = listOf(appRef("work")))
++        )).withResolvedLinks()
++        val proposed = current.copy(blockedAppGroups = current.blockedAppGroups.filter { it.id != "work" })
++        assertTrue(RestrictionComparator.isSameOrStricter(GatedSettingsField.APP_GROUPS, current, proposed))
++    }
++
++    @Test
++    fun removingADeletedSourceIsWeaker() {
++        val current = Settings(blockedAppGroups = listOf(
++            app("work", everyday(9, 12)),
++            app("side", everyday(14, 15)),
++            app("claude", everyday(0, 1), link = listOf(appRef("work"), appRef("side")))
++        )).withResolvedLinks().let { saved ->
++            saved.copy(blockedAppGroups = saved.blockedAppGroups.filter { it.id != "side" }).withResolvedLinks()
++        }
++        val proposed = current.copy(blockedAppGroups = current.blockedAppGroups.map { group ->
++            if (group.id == "claude") group.copy(scheduleLink = group.scheduleLink.copy(sources = listOf(appRef("work"))))
++            else group
++        })
++        assertFalse(RestrictionComparator.isSameOrStricter(GatedSettingsField.APP_GROUPS, current, proposed))
++    }
++
++    @Test
++    fun aPendingKeywordChangeCannotBeSkippedByLinkingToIt() {
++        val wide = KeywordBlocker(isActive = true, keywordGroups = listOf(keyword("social", everyday(8, 18))))
++        val narrow = wide.copy(keywordGroups = listOf(keyword("social", everyday(12, 13))))
++        val current = Settings(
++            blockedAppGroups = listOf(app("claude", everyday(9, 17))),
++            keywordBlockerConfig = wide
++        ).withPending(GatedSettingsField.KEYWORD_BLOCKER, Gson().toJson(narrow))
++        val proposed = current.copy(blockedAppGroups = listOf(
++            app("claude", everyday(9, 17), link = listOf(BlockRef(BlockRef.KIND_KEYWORD, "social")))
++        ))
++        assertFalse(RestrictionComparator.isSameOrStricter(GatedSettingsField.APP_GROUPS, current, proposed))
++    }
++
++    @Test
++    fun aPendingLinkCannotBeSkippedByShorteningItsSource() {
++        val current = Settings(
++            blockedAppGroups = listOf(app("claude", everyday(9, 17))),
++            keywordBlockerConfig = KeywordBlocker(isActive = true, keywordGroups = listOf(
++                keyword("social", everyday(8, 18)).copy(isActive = false)
++            ))
++        ).withPending(GatedSettingsField.APP_GROUPS, Gson().toJson(listOf(
++            app("claude", everyday(9, 17), link = listOf(BlockRef(BlockRef.KIND_KEYWORD, "social")))
++        )))
++        val proposed = current.copy(keywordBlockerConfig = current.keywordBlockerConfig.copy(keywordGroups = listOf(
++            keyword("social", everyday(12, 13)).copy(isActive = false)
++        )))
++        assertFalse(RestrictionComparator.isSameOrStricter(GatedSettingsField.KEYWORD_BLOCKER, current, proposed))
++    }
++
++    @Test
++    fun anUnrelatedPendingChangeDoesNotHoldAStricterOne() {
++        val wide = KeywordBlocker(isActive = true, keywordGroups = listOf(keyword("social", everyday(8, 18))))
++        val narrow = wide.copy(keywordGroups = listOf(keyword("social", everyday(12, 13))))
++        val current = Settings(
++            blockedAppGroups = listOf(app("claude", everyday(9, 17))),
++            keywordBlockerConfig = wide
++        ).withPending(GatedSettingsField.KEYWORD_BLOCKER, Gson().toJson(narrow))
++        val proposed = current.copy(blockedAppGroups = listOf(app("claude", everyday(8, 18))))
++        assertTrue(RestrictionComparator.isSameOrStricter(GatedSettingsField.APP_GROUPS, current, proposed))
++    }
++
++    @Test
 +    fun addingAnAppToAnAllowedGroupIsWeaker() {
 +        val current = Settings(blockedAppGroups = listOf(
 +            app("essentials", everyday(0, 24), active = false).copy(selectedPackages = listOf("maps")),
@@ -1665,6 +1992,17 @@ index 0000000..35c863e
 +    }
 +
 +    @Test
++    fun groupsThatAddNewAppsAreNotAllowedGroups() {
++        val essentials = app("essentials", everyday(0, 24)).copy(
++            selectedPackages = listOf("maps", "newly.installed"),
++            autoAddNewApps = true
++        )
++        val everything = allExcept(allowed = listOf("bank"), allowedGroups = listOf("essentials"))
++        assertEquals(setOf("bank"), LinkedBlocksResolver.allowedPackages(everything, listOf(essentials, everything)))
++        assertFalse(LinkedBlocksResolver.canBeAllowedGroup(essentials))
++    }
++
++    @Test
 +    fun turningAllAppsExceptOffIsWeaker() {
 +        val on = allExcept(allowed = listOf("maps"))
 +        val off = on.copy(allAppsExcept = on.allAppsExcept.copy(enabled = false), selectedPackages = listOf("claude"))
@@ -1686,6 +2024,11 @@ index 0000000..35c863e
 +        assertFalse(RestrictionComparator.appGroups(
 +            listOf(blocksSettings),
 +            listOf(blocksSettings.copy(allAppsExcept = AllAppsExceptConfig(enabled = true)))
++        ))
++        val blocksCurbox = app("g", everyday(0, 24)).copy(selectedPackages = listOf(BuildConfig.APPLICATION_ID))
++        assertFalse(RestrictionComparator.appGroups(
++            listOf(blocksCurbox),
++            listOf(blocksCurbox.copy(allAppsExcept = AllAppsExceptConfig(enabled = true)))
 +        ))
 +    }
 +
@@ -1724,6 +2067,19 @@ index 0000000..35c863e
 +        assertEquals(settings.blockedAppGroups, restored.blockedAppGroups)
 +        assertEquals(settings.keywordBlockerConfig.keywordGroups, restored.keywordBlockerConfig.keywordGroups)
 +    }
++
++    private fun Settings.withPending(field: GatedSettingsField, json: String) = copy(
++        settingsChangeDelayConfig2 = settingsChangeDelayConfig2.copy(
++            isEnabled = true,
++            delayMinutes = 60,
++            pendingChanges = listOf(PendingSettingsChange(
++                field = field.name,
++                newValueJson = json,
++                requestedAtMs = 0L,
++                appliesAtMs = 1L
++            ))
++        )
++    )
 +
 +    private fun everyday(startHour: Int, endHour: Int) = AppTimeConfig(
 +        isEveryday = true,
