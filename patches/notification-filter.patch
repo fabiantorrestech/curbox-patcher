@@ -1,4 +1,4 @@
-From 1de1bdc6d84fe0a2746df41a91ffbb00eabe9d23 Mon Sep 17 00:00:00 2001
+From 9b6e109a08771401c3838c58c0f8756061d89a6b Mon Sep 17 00:00:00 2001
 From: fab <46858378+fabiantorrestech@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 21:03:21 -0600
 Subject: [PATCH] feat(notifications): notification filter that keeps a list of
@@ -22,35 +22,35 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01AeXNKkPs4fgdqfFcoLEVJH
 ---
  app/src/main/AndroidManifest.xml              |  20 +
- .../curbox/blockers/NotificationFilter.kt     | 578 ++++++++++++++++++
+ .../curbox/blockers/NotificationFilter.kt     | 680 ++++++++++++++++++
  .../blockers/NotificationFilterRules.kt       |  89 +++
- .../NotificationFilterDatabase.kt             | 182 ++++++
+ .../NotificationFilterDatabase.kt             | 182 +++++
  .../data/models/NotificationFilterConfig.kt   |  94 +++
  .../models/ScheduledNotificationsConfig.kt    |   3 +-
- .../hardcoded/NotificationFilterDefaults.kt   | 184 ++++++
+ .../hardcoded/NotificationFilterDefaults.kt   | 184 +++++
  .../receivers/NotificationFilterReminders.kt  | 122 ++++
  .../services/ScheduledNotificationsService.kt |  11 +
- .../ui/activity/NotificationFilterActivity.kt | 104 ++++
+ .../ui/activity/NotificationFilterActivity.kt | 104 +++
  .../main/reducers/ReducersFragment.kt         |   9 +
  .../notification_filter/AppLabels.kt          |  25 +
- .../FilteredNotificationsFragment.kt          | 313 ++++++++++
- .../NotificationAppTypesFragment.kt           | 154 +++++
- .../NotificationAppsFragment.kt               | 183 ++++++
- .../NotificationChannelsFragment.kt           | 151 +++++
- .../NotificationFilterSettingsFragment.kt     | 229 +++++++
- .../NotificationFilterViewModel.kt            | 254 ++++++++
- .../NotificationTypeDialog.kt                 | 193 ++++++
+ .../FilteredNotificationsFragment.kt          | 313 ++++++++
+ .../NotificationAppTypesFragment.kt           | 154 ++++
+ .../NotificationAppsFragment.kt               | 183 +++++
+ .../NotificationChannelsFragment.kt           | 151 ++++
+ .../NotificationFilterSettingsFragment.kt     | 229 ++++++
+ .../NotificationFilterViewModel.kt            | 254 +++++++
+ .../NotificationTypeDialog.kt                 | 193 +++++
  .../ScheduledNotificationsViewModel.kt        |   4 +-
  .../curbox/utils/RestrictionComparator.kt     |  10 +-
  app/src/main/res/drawable/bg_nf_pill.xml      |   5 +
  .../res/drawable/ic_notification_filter.xml   |   9 +
  .../layout/activity_notification_filter.xml   |  12 +
- .../dialog_notification_channel_rule.xml      |  77 +++
- .../fragment_filtered_notifications.xml       | 109 ++++
+ .../dialog_notification_channel_rule.xml      |  77 ++
+ .../fragment_filtered_notifications.xml       | 109 +++
  .../fragment_notification_app_types.xml       | 123 ++++
  .../res/layout/fragment_notification_apps.xml |  40 ++
  .../layout/fragment_notification_channels.xml |  50 ++
- .../fragment_notification_filter_settings.xml | 259 ++++++++
+ .../fragment_notification_filter_settings.xml | 259 +++++++
  app/src/main/res/layout/fragment_reducers.xml |  64 ++
  .../res/layout/item_filtered_notification.xml |  86 +++
  .../main/res/layout/item_notification_app.xml |  49 ++
@@ -64,7 +64,7 @@ Claude-Session: https://claude.ai/code/session_01AeXNKkPs4fgdqfFcoLEVJH
  .../values/strings_notification_filter.xml    | 125 ++++
  app/src/main/res/xml/backup_rules.xml         |  14 +
  app/src/main/res/xml/full_backup_rules.xml    |   7 +
- 43 files changed, 4110 insertions(+), 3 deletions(-)
+ 43 files changed, 4212 insertions(+), 3 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/NotificationFilterRules.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/data/db/notificationfilter/NotificationFilterDatabase.kt
@@ -142,10 +142,10 @@ index b24a58c8..cfb71ef1 100644
              android:exported="false"
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt b/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt
 new file mode 100644
-index 00000000..db6be500
+index 00000000..05f4f309
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt
-@@ -0,0 +1,578 @@
+@@ -0,0 +1,680 @@
 +package neth.iecal.curbox.blockers
 +
 +import android.app.Activity
@@ -188,6 +188,8 @@ index 00000000..db6be500
 +import neth.iecal.curbox.data.models.upgradeLegacyAppGroupConfigs
 +import neth.iecal.curbox.receivers.NotificationFilterReminders
 +import neth.iecal.curbox.ui.activity.NotificationFilterActivity
++import neth.iecal.curbox.utils.LaunchableApps
++import neth.iecal.curbox.utils.LinkedBlocksResolver
 +import neth.iecal.curbox.utils.UsageStatsHelper
 +import neth.iecal.curbox.utils.activeWindow
 +import java.text.SimpleDateFormat
@@ -226,6 +228,28 @@ index 00000000..db6be500
 +
 +        /** Shared by every instance, so a quick listener restart can't run two flushes at once. */
 +        private val flushLock = Mutex()
++        /** How often the apps of "all apps except" groups are read again (new installs). */
++        private const val BLOCKED_APPS_REFRESH_MS = 10 * 60_000L
++        private const val EXIT_WAIT_MS = 2_000L
++
++        /** Connected filters in this process, for [flushBeforeProcessExit]. Main thread only. */
++        private val connected = LinkedHashSet<NotificationFilter>()
++        /** List and strip writes still running, so a process stop can wait for them. */
++        private val writesInFlight = java.util.concurrent.atomic.AtomicInteger(0)
++
++        /**
++         * The blocker process is about to stop itself (it hosts this listener too). Writes the
++         * gathered counts and waits briefly for list writes, so a notification already taken
++         * from the shade still reaches the list. Tap actions live in memory and are lost.
++         * Main thread.
++         */
++        fun flushBeforeProcessExit() {
++            connected.toList().forEach { it.flushCountsNow() }
++            val deadline = System.currentTimeMillis() + EXIT_WAIT_MS
++            while (writesInFlight.get() > 0 && System.currentTimeMillis() < deadline) {
++                Thread.sleep(20)
++            }
++        }
 +
 +        fun dayOf(ms: Long): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ms))
 +    }
@@ -250,6 +274,10 @@ index 00000000..db6be500
 +
 +    private var config = NotificationFilterConfig()
 +    private var appGroups: List<AppGroup> = emptyList()
++    /** The apps each group really blocks, "all apps except" groups included. */
++    private var groupPackages: Map<String, Set<String>> = emptyMap()
++    private var groupPackagesAtMs = 0L
++    private var groupPackagesJob: Job? = null
 +    private var isConnected = false
 +    private var hasSettings = false
 +    private var isHoldActive = false
@@ -300,10 +328,15 @@ index 00000000..db6be500
 +        isHoldActive = settings.scheduledNotificationsConfig.isActive
 +        // Settings are written often (for example the blocker's heartbeat), so only drop the
 +        // usage cache when the app groups really changed.
-+        val newGroups = settings.blockedAppGroups.upgradeLegacyAppGroupConfigs()
++        // Linked blocks use their sources' hours, as the app blocker sees them
++        val newGroups = LinkedBlocksResolver.resolve(
++            settings.blockedAppGroups,
++            settings.keywordBlockerConfig.keywordGroups
++        ).first.upgradeLegacyAppGroupConfigs()
 +        if (newGroups != appGroups) {
 +            appGroups = newGroups
 +            usageExhaustedCache.clear()
++            refreshGroupPackages()
 +        }
 +        if (!changed) return
 +        NotificationFilterReminders.schedule(service, newConfig)
@@ -313,7 +346,53 @@ index 00000000..db6be500
 +        }
 +    }
 +
++    /**
++     * Works out each group's apps the way the app blocker does. "All apps except" groups need the
++     * launchable apps, a package manager call, so this runs in the background.
++     */
++    private fun refreshGroupPackages() {
++        val groups = appGroups
++        groupPackages = groups.associate { group ->
++            group.id to if (group.allAppsExcept.enabled) {
++                groupPackages[group.id].orEmpty()
++            } else {
++                group.selectedPackages.map(String::trim).toSet()
++            }
++        }
++        groupPackagesAtMs = System.currentTimeMillis()
++        if (groups.none { it.allAppsExcept.enabled }) return
++        groupPackagesJob?.cancel()
++        groupPackagesJob = scope.launch {
++            try {
++                val resolved = withContext(Dispatchers.IO) {
++                    val blockable = LaunchableApps.blockable(service)
++                    groups.associate { group ->
++                        group.id to if (group.allAppsExcept.enabled) {
++                            blockable - LinkedBlocksResolver.allowedPackages(group, groups)
++                        } else {
++                            group.selectedPackages.map(String::trim).toSet()
++                        }
++                    }
++                }
++                if (groups != appGroups) return@launch
++                groupPackages = resolved
++                usageExhaustedCache.clear()
++                if (isConnected) filterShowing()
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                crashLogger.logNonFatalError(e)
++            }
++        }
++    }
++
++    private fun packagesOf(group: AppGroup): Set<String> {
++        if (System.currentTimeMillis() - groupPackagesAtMs > BLOCKED_APPS_REFRESH_MS) refreshGroupPackages()
++        return groupPackages[group.id] ?: group.selectedPackages.map(String::trim).toSet()
++    }
++
 +    fun onConnected() {
++        connected.add(this)
 +        isConnected = true
 +        if (!receiverRegistered) {
 +            ContextCompat.registerReceiver(
@@ -356,6 +435,7 @@ index 00000000..db6be500
 +    }
 +
 +    fun onDestroy() {
++        connected.remove(this)
 +        isConnected = false
 +        if (receiverRegistered) {
 +            runCatching { service.unregisterReceiver(tapActionReceiver) }
@@ -442,6 +522,7 @@ index 00000000..db6be500
 +            text = textOf(notification),
 +            updatedAtMs = now
 +        )
++        writesInFlight.incrementAndGet()
 +        scope.launch {
 +            try {
 +                withContext(Dispatchers.IO) {
@@ -453,6 +534,8 @@ index 00000000..db6be500
 +                throw e
 +            } catch (e: Exception) {
 +                crashLogger.logNonFatalError(e)
++            } finally {
++                writesInFlight.decrementAndGet()
 +            }
 +        }
 +        return true
@@ -481,6 +564,7 @@ index 00000000..db6be500
 +            text = textOf(notification),
 +            postedAtMs = sbn.postTime
 +        )
++        writesInFlight.incrementAndGet()
 +        scope.launch {
 +            try {
 +                withContext(Dispatchers.IO) { dao.upsertFiltered(entry) }
@@ -488,6 +572,8 @@ index 00000000..db6be500
 +                throw e
 +            } catch (e: Exception) {
 +                crashLogger.logNonFatalError(e)
++            } finally {
++                writesInFlight.decrementAndGet()
 +            }
 +        }
 +    }
@@ -526,7 +612,7 @@ index 00000000..db6be500
 +    private fun isBlockedNow(sbn: StatusBarNotification): Boolean {
 +        val now = System.currentTimeMillis()
 +        for (group in appGroups) {
-+            if (!group.isActive || sbn.packageName !in group.selectedPackages.map(String::trim)) continue
++            if (!group.isActive || sbn.packageName !in packagesOf(group)) continue
 +            val groupConfig = group.config ?: continue
 +            if (appBlockerPrefs.getLong("cooldown_${group.id}", 0L) > now) continue
 +            val window = groupConfig.schedule.activeWindow(now) ?: continue
@@ -550,13 +636,11 @@ index 00000000..db6be500
 +        scope.launch {
 +            try {
 +                val usedMs = withContext(Dispatchers.IO) {
-+                    usageStats.getForegroundUsageBetween(
-+                        group.selectedPackages.map(String::trim).toSet(), startMs, endMs
-+                    )
++                    usageStats.getForegroundUsageBetween(packagesOf(group), startMs, endMs)
 +                }
 +                val usage = group.config?.usage ?: return@launch
 +                val dayIndex = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK) - 1
-+                val limitMinutes = if (usage.isDailyUniform) usage.uniformLimit else usage.dailyLimits[dayIndex]
++                val limitMinutes = if (usage.isDailyUniform) usage.uniformLimit else usage.dailyLimits.getOrElse(dayIndex) { 0L }
 +                val usedUp = usedMs >= limitMinutes * 60_000L
 +                usageExhaustedCache[group.id] = System.currentTimeMillis() to usedUp
 +                // Notifications that came in while the read ran saw "not used up", so check
@@ -581,7 +665,8 @@ index 00000000..db6be500
 +    // Counting
 +
 +    private fun countPosted(packageName: String, channelId: String, channel: NotificationChannel?, isUpdate: Boolean) {
-+        if (packageName == service.packageName && channelId == CHANNEL_ID) return
++        // Curbox's own notifications (the usage and unlock timers re-post every second) are not counted
++        if (packageName == service.packageName) return
 +        rollDayIfNeeded()
 +        val delta = pendingCounts.getOrPut(CountKey(packageName, channelId)) {
 +            CountDelta(channel?.name?.toString().orEmpty(), channel?.importance ?: 0)
@@ -630,6 +715,23 @@ index 00000000..db6be500
 +            } catch (e: Exception) {
 +                crashLogger.logNonFatalError(e)
 +            }
++        }
++    }
++
++    /** Writes the gathered counts before returning, for a process that is about to stop. */
++    private fun flushCountsNow() {
++        if (pendingCounts.isEmpty()) return
++        val day = countDay
++        val deltas = pendingCounts.toMap()
++        pendingCounts.clear()
++        try {
++            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
++                kotlinx.coroutines.withTimeoutOrNull(EXIT_WAIT_MS) {
++                    flushLock.withLock { writeCounts(day, deltas) }
++                }
++            }
++        } catch (e: Exception) {
++            crashLogger.logNonFatalError(e)
 +        }
 +    }
 +
@@ -3199,10 +3301,10 @@ index 71fd6a37..69572346 100644
  
      fun updateAllowedApps(allowedApps: List<String>) {
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-index 9917d6df..155db8bb 100755
+index 472048d8..6169001f 100755
 --- a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-@@ -203,10 +203,18 @@ object RestrictionComparator {
+@@ -268,10 +268,18 @@ object RestrictionComparator {
              new.breakMinutes >= old.breakMinutes
      }
  
@@ -4561,5 +4663,5 @@ index 00000000..83f6e676
 +    <exclude domain="database" path="notification_filter.db-shm" />
 +</full-backup-content>
 -- 
-2.54.0.windows.1
+2.43.0
 

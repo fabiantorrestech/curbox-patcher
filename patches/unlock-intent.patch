@@ -1,4 +1,4 @@
-From 3844ed75f4ebabdc1a6ecd74295f0306929f0ce7 Mon Sep 17 00:00:00 2001
+From d43ecc73f6298d52e6d92e735739e49b4abd45c0 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Tue, 8 Dec 2026 00:50:36 +0000
 Subject: [PATCH] feat(gentle prompts): intent on any unlock, group targets,
@@ -1678,7 +1678,7 @@ index 00000000..623b5d22
 +    }
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-index 6bf8a81f..cb14ed48 100755
+index 624552b5..4df3ad74 100755
 --- a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 @@ -2,6 +2,7 @@ package neth.iecal.curbox.utils
@@ -1740,7 +1740,7 @@ index 6bf8a81f..cb14ed48 100755
      }
  
      fun sipStretch(old: SipStretchConfig, new: SipStretchConfig): Boolean {
-@@ -440,6 +472,7 @@ object RestrictionComparator {
+@@ -448,6 +480,7 @@ object RestrictionComparator {
          val dialogHiddenOk = !o.isWarningDialogHidden || n.isWarningDialogHidden
          val proceedDelayOk = n.proceedDelayInSecs >= o.proceedDelayInSecs
          val vibrateOk = !o.vibrateAndIncBrightness || n.vibrateAndIncBrightness
@@ -1748,7 +1748,7 @@ index 6bf8a81f..cb14ed48 100755
          val restartWaitOk = !o.restartWaitWhenScreenOff || n.restartWaitWhenScreenOff
          val oldWait = UnlockWaitSettings.of(o)
          val newWait = UnlockWaitSettings.of(n)
-@@ -462,7 +495,8 @@ object RestrictionComparator {
+@@ -470,7 +503,8 @@ object RestrictionComparator {
          val qrOk = unlockKeysOk(o.isQrUnlockRequirementEnabled, n.isQrUnlockRequirementEnabled, o.qrKeys, n.qrKeys)
          val nfcOk = unlockKeysOk(o.isNfcUnlockRequirementEnabled, n.isNfcUnlockRequirementEnabled, o.nfcKeys, n.nfcKeys)
          val typingOk = !o.isTypingRequirementEnabled || n.isTypingRequirementEnabled
@@ -1758,7 +1758,7 @@ index 6bf8a81f..cb14ed48 100755
          val adaptiveMathOk = !o.isAdaptiveMathRequirementEnabled ||
              n.isAdaptiveMathRequirementEnabled
          val adaptiveMathQuestionCountOk = when {
-@@ -484,13 +518,13 @@ object RestrictionComparator {
+@@ -492,13 +526,13 @@ object RestrictionComparator {
              else -> true
          }
          val intentMinLengthOk = when {

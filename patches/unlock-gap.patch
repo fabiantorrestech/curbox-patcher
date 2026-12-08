@@ -1,4 +1,4 @@
-From c27646a0ba3ece6cafc36917477fae423d94a1eb Mon Sep 17 00:00:00 2001
+From 587f40a19ac823e77011e8a98f4e295383623a3f Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Sat, 14 Nov 2026 02:17:34 -0600
 Subject: [PATCH] feat(app blocker): one unlock wait (cooldown + growing wait),
@@ -1056,10 +1056,10 @@ index c622b59a..18727b63 100755
      }
  }
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/ReducersFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/ReducersFragment.kt
-index 407b9099..cf6a2bb9 100644
+index 2d06384a..1b0f5485 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/ReducersFragment.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/ReducersFragment.kt
-@@ -153,6 +153,14 @@ class ReducersFragment : Fragment() {
+@@ -162,6 +162,14 @@ class ReducersFragment : Fragment() {
              startActivity(intent)
          }
  
@@ -2017,7 +2017,7 @@ index ef7e11ee..b7aad886 100644
              gson.toJson(value)
          }.getOrNull()
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-index 97e995d3..6bf8a81f 100755
+index c10f0389..624552b5 100755
 --- a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 @@ -1,5 +1,6 @@
@@ -2066,7 +2066,7 @@ index 97e995d3..6bf8a81f 100755
      fun changeDelay(old: SettingsChangeDelayConfig, new: SettingsChangeDelayConfig): Boolean {
          // Off or set to no wait means the timer holds nothing, so any change to it passes
          val timeOk = !old.isEnabled || old.delayMinutes <= 0 ||
-@@ -420,6 +440,17 @@ object RestrictionComparator {
+@@ -428,6 +448,17 @@ object RestrictionComparator {
          val dialogHiddenOk = !o.isWarningDialogHidden || n.isWarningDialogHidden
          val proceedDelayOk = n.proceedDelayInSecs >= o.proceedDelayInSecs
          val vibrateOk = !o.vibrateAndIncBrightness || n.vibrateAndIncBrightness
@@ -2084,7 +2084,7 @@ index 97e995d3..6bf8a81f 100755
          val proceedLimitOk = when {
              o.proceedLimitEnabled && !n.proceedLimitEnabled -> false
              o.proceedLimitEnabled && n.proceedLimitEnabled ->
-@@ -459,7 +490,7 @@ object RestrictionComparator {
+@@ -467,7 +498,7 @@ object RestrictionComparator {
  
          return onEachOpenOk && cooldownOk && dynamicIntervalOk &&
              proceedDisabledOk && dialogHiddenOk &&
@@ -2177,10 +2177,10 @@ index f4a1024e..ac508e5d 100644
          android:id="@+id/urge_surf_offer"
          style="@style/TextAppearance.Material3.BodyMedium"
 diff --git a/app/src/main/res/layout/fragment_reducers.xml b/app/src/main/res/layout/fragment_reducers.xml
-index f41641d9..b1c2895b 100644
+index 161fed61..30b27860 100644
 --- a/app/src/main/res/layout/fragment_reducers.xml
 +++ b/app/src/main/res/layout/fragment_reducers.xml
-@@ -1074,6 +1074,69 @@
+@@ -1138,6 +1138,69 @@
              </LinearLayout>
          </com.google.android.material.card.MaterialCardView>
  

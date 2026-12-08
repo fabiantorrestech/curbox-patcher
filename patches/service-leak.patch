@@ -1,4 +1,4 @@
-From 1e50179adcb92840e1a2a404860e8765474e7676 Mon Sep 17 00:00:00 2001
+From 2e319cc4a79e71adea085ae49572b7d7207046d6 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Mon, 16 Nov 2026 01:09:51 -0600
 Subject: [PATCH] fix(app blocker): restart the blocker process after a few
@@ -19,12 +19,12 @@ The next bind starts a fresh process.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../curbox/services/AppBlockerService.kt      |  1 +
- .../curbox/services/DeadServiceRecycler.kt    | 39 +++++++++++++++++++
- 2 files changed, 40 insertions(+)
+ .../curbox/services/DeadServiceRecycler.kt    | 45 +++++++++++++++++++
+ 2 files changed, 46 insertions(+)
  create mode 100644 app/src/main/java/neth/iecal/curbox/services/DeadServiceRecycler.kt
 
 diff --git a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-index 3da3d7aa..4cb8faaf 100644
+index 12119e77..c98fce28 100644
 --- a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 +++ b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 @@ -291,6 +291,7 @@ class AppBlockerService : BaseBlockingService() {
@@ -37,10 +37,10 @@ index 3da3d7aa..4cb8faaf 100644
      private inline fun cleanupFeature(name: String, cleanup: () -> Unit) {
 diff --git a/app/src/main/java/neth/iecal/curbox/services/DeadServiceRecycler.kt b/app/src/main/java/neth/iecal/curbox/services/DeadServiceRecycler.kt
 new file mode 100644
-index 00000000..214a2b24
+index 00000000..11193091
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/services/DeadServiceRecycler.kt
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,45 @@
 +package neth.iecal.curbox.services
 +
 +import android.os.Handler
@@ -61,7 +61,10 @@ index 00000000..214a2b24
 + * Only a new process frees them. Once [MAX_ENDED_SERVICES] have ended, the process stops itself
 + * right after the latest one is cleaned up. Nothing is lost: the trackers save synchronously in
 + * onDestroy, and Android writes pending SharedPreferences to disk after onDestroy returns, before
-+ * the posted stop runs. When the system binds the service again it starts a fresh process.
++ * the posted stop runs. The notification listener lives in this process too and never sees an
++ * onDestroy, so the notification filter writes its counts and list entries first; only the tap
++ * actions of saved notifications (kept in memory) are lost. When the system binds the services
++ * again it starts a fresh process.
 + *
 + * Normal use rarely restarts the service, so most processes never get here.
 + */
@@ -77,9 +80,12 @@ index 00000000..214a2b24
 +        endedServices++
 +        if (endedServices < MAX_ENDED_SERVICES) return
 +        Log.w(TAG, "$endedServices blocker services ended in this process; restarting it to free them")
-+        Handler(Looper.getMainLooper()).post { Process.killProcess(Process.myPid()) }
++        Handler(Looper.getMainLooper()).post {
++            runCatching { neth.iecal.curbox.blockers.NotificationFilter.flushBeforeProcessExit() }
++            Process.killProcess(Process.myPid())
++        }
 +    }
 +}
 -- 
-2.54.0.windows.1
+2.43.0
 
