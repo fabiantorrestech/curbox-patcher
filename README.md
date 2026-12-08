@@ -1,6 +1,6 @@
 # curbox-patcher
 
-Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with eight extra patches:
+Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with nine extra patches:
 
 - **Grayscale: Curbox only switches off a grayscale filter it switched on itself.** Filters that you or another app (such as GrayScaler+) turn on are left alone. With no grayscale groups, or all groups disabled, Curbox never changes the grayscale setting.
 - **Firefox: links opened from another app are checked right away.** In stock Curbox, a link opened in Firefox from a text or chat showed its first page unblocked, and the block only came on the first tap inside the page.
@@ -10,6 +10,7 @@ Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid f
 - **Unlock intent: say what you're opening an app for, and see it on the gentle prompt.** Any unlock type (wait, QR, NFC, typing, math, external) can also ask for your intent (40 characters by default, you pick the number). Your intent then shows on top of the gentle prompt while the unlock lasts, next to the prompt's own message. Gentle prompts can now also target whole app groups and keyword (website) groups, at any time or only during each group's block hours.
 - **Privacy: browsing data stays out of diagnostic logs.** Crash logs and Android log messages keep only the error type and where it happened, not error messages, script output, active intents or the websites you visited.
 - **Memory: frequent blocker restarts no longer crash Curbox.** Android keeps every ended blocker service in memory, so many restarts in a row (for example from automation tools that read the screen, like `uiautomator dump`) ran Curbox out of memory. The blocker process now restarts itself after three of them.
+- **Notification filter: only the apps you allow can notify you.** Notifications from every other app are taken away as they arrive and kept in a list you can read any time (for 7 days), like the filter in Minimalist Phone, but without using it as your launcher. Rules per app and per type of notification, sensible defaults (people, time and money apps), a quiet count notification, reminders at times you pick, and optional filtering of apps an app group is blocking.
 
 Unofficial build, not made by the Curbox developers. Supports Curbox **7 and later**. The patches are made against Curbox 7; the builds for Curbox 6 stay under Releases.
 
@@ -185,6 +186,20 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
 - **Nothing is lost.** The trackers already save synchronously in `onDestroy`, and Android writes pending preferences to disk before the stop runs. Normal use rarely restarts the service, so most processes never reach three.
 - **Checked on a phone (Pixel 5, debug build):** 20 `uiautomator dump` calls in a row. Stock Curbox 7 kept every ended service (4 contexts grew to 24, still there after a forced GC). With the fix it stayed at 4 to 6, the service came back bound each time, and no crash.
 
+### What the notification filter patch changes
+
+- **Where.** Reducers > Scheduled Notifications > **Notification filter**. It is a second mode for Curbox's notification listener: either hold notifications until set times (stock) or filter them into a list. Turning one on turns the other off. It needs notification access, like Scheduled Notifications.
+- **What gets filtered.** In order: calls, alarms and full screen notifications always come through. Ongoing ones (music, timers) come through unless "Also filter ongoing notifications" is on. If "Always filter apps Curbox is blocking" is on, an app an active group is blocking right now is filtered, unless it (or that type of notification) is on its "still notify while blocked" list. Then a rule for that type of notification (Android calls it a channel) wins: always let through, or always filter. Then apps on the allowed list come through. Apps that are part of Android (no app drawer icon, like System UI) come through. Everything else is filtered.
+- **Defaults.** The first time it is turned on, the allowed list is filled with installed apps for people, time and money: a built in list (messages, calls, mail, music, rides and delivery, payments, authenticators, Play Store) plus any app whose package name contains `dialer`, `incallui`, `contacts`, `messenger`, `calendar`, `clock`, `alarm`, `weather`, `camera` or `bank`. Apps installed later start filtered. The idea comes from studying Minimalist Phone's filter (default deny, per app); the list here is Curbox's own.
+- **The list.** A quiet ongoing notification shows how many new ones were filtered; tapping it opens the list (newest first, 12 hour times). Tap an entry to open it the way the original notification would have; swipe to clear; Clear all at the bottom. Opening needs the original tap action, which only lives in memory: after the blocker process restarts, Curbox opens the app instead.
+- **Rules per type.** "Rules for each type of notification" lists every app and type seen in the last 7 days, busiest first, with counts and whether it makes a sound. Tap one to set a rule. Export counts saves a CSV of 30 days of counts.
+- **Reminders.** Per weekday, up to 6 times a day. Only shown when there is something new in the list. Inexact alarms with a 10 minute window, so no exact alarm permission.
+- **Counting.** While the filter or Scheduled Notifications is on, Curbox counts every app's notifications per type and day (counts only, never content), so you can see which types to turn off in Android's own settings. Turning a type off there is the only way to be sure it never makes a sound: the filter removes a notification a moment after it arrives.
+- **Checked on a phone (Pixel 5, Android 16, debug build with all six patches, Minimalist's filter paused):** turning it on seeded 7 allowed apps and removed Minimalist's clearable notification while WhatsApp (allowed), Android system notices and ongoing ones stayed; tapping that entry opened Minimalist's own page through the original tap action; an "always filter" rule on the shell's channel removed the ones already showing and a new one 242 ms after it arrived (Minimalist measured 230 to 260 ms); swipe to clear; the count notification read "1 new filtered notification"; "also filter ongoing" snoozed a foreground service notification for an hour (Android ignores a cancel for those but allows a snooze); with a 10 minute change delay, turning a toggle off and switching to Scheduled Notifications were both held, while adding a reminder applied at once; the reminder alarm was set as an inexact alarm with a 10 minute window. Not checked on a phone: "always filter apps Curbox is blocking" (no app group on the test phone), and the fallback that opens the app when the tap action is gone.
+- **Settings change delay.** The filter's settings are part of the Scheduled Notifications setting, so weaker changes wait out the delay: turning it off, allowing more apps, removing an "always filter" rule, adding an "always let through" rule, turning a toggle off, or letting more apps through while blocked. Reminder times never wait.
+- **Stored data.** One new field, `filter`, inside the Scheduled Notifications settings, with defaults (old backups still load). Filtered notifications and counts are in their own small database, `notification_filter.db`, so Curbox's main database never changes (see [ADR 2](doc/adr/0002-separate-database-for-the-notification-filter.md)). They are not part of the settings backup.
+- **Files:** new `NotificationFilter.kt`, `NotificationFilterRules.kt` (rules only), `NotificationFilterConfig.kt`, `NotificationFilterDatabase.kt`, `NotificationFilterDefaults.kt`, `NotificationFilterReminders.kt`, `NotificationFilterActivity.kt` and its three screens, layouts, two menus, `strings_notification_filter.xml`; small edits to `ScheduledNotificationsService.kt` (hook lines), `ScheduledNotificationsConfig.kt` (one field), `RestrictionComparator.kt` (one function split), the Scheduled Notifications screen, view model and layout, and the manifest. No edits to `strings.xml`, `Settings.kt`, `DataStore.kt` or `AppBlocker.kt`, so it applies cleanly beside the other patches.
+
 ## Patching it yourself
 
 ### Usually: nothing
@@ -212,6 +227,7 @@ scripts/refresh-patch.sh ../curbox-android 7 quick-browser        # quick browse
 scripts/refresh-patch.sh ../curbox-android 7 linked-blocks        # linked blocks
 scripts/refresh-patch.sh ../curbox-android 7 privacy-logs         # privacy
 scripts/refresh-patch.sh ../curbox-android 7 unlock-intent        # unlock intent and gentle prompt groups
+scripts/refresh-patch.sh ../curbox-android 7 notification-filter  # notification filter
 ```
 
 `7` is the new Curbox release. Run it once for each patch that failed.
@@ -359,12 +375,14 @@ What a backup does **not** carry, in either app:
 patches/firefox-url-rescan.patch   the Firefox patch, from curbox-android branch patch/firefox-url-rescan
 patches/grayscale.patch            the grayscale patch, from curbox-android branch patch/grayscale
 patches/linked-blocks.patch        the linked blocks patch, from curbox-android branch patch/linked-blocks
+patches/notification-filter.patch  the notification filter, from curbox-android branch patch/notification-filter
 patches/privacy-logs.patch         the privacy patch, from curbox-android branch patch/privacy-logs
 patches/quick-browser.patch        the quick browser windows patch, from curbox-android branch patch/quick-browser
 patches/service-leak.patch         the memory fix, from curbox-android branch patch/service-leak
 patches/unlock-gap.patch           the unlock waits patch, from curbox-android branch patch/unlock-gap
 patches/unlock-intent.patch        the unlock intent patch, from curbox-android branch patch/unlock-intent
 scripts/refresh-patch.sh           moves one patch onto a new Curbox release and re-exports it
+doc/adr/                           decision records (why a patch is shaped the way it is)
 ```
 
 ## License
