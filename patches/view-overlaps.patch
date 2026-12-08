@@ -1,0 +1,1330 @@
+From 45d075ab21395c6387166666766aba9bde2d9062 Mon Sep 17 00:00:00 2001
+From: Curbox Patcher <curbox-patcher@example.invalid>
+Date: Tue, 8 Dec 2026 01:20:59 -0600
+Subject: [PATCH] feat(blockers): overlap viewer for app and keyword groups
+
+A button on the App Pause and Keyword Blocker screens shows which blocks
+share apps or websites during the same hours, which rules differ, whose
+warning shows first, and how to fix it. Allowed-but-still-blocked apps of
+"all apps except" groups, paused groups, likely matching keywords and
+keyword-group settings with no effect are listed too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../curbox/ui/activity/FragmentActivity.kt    |   2 +
+ .../appBlocker/AppBlockerGroupsFragment.kt    |  24 ++
+ .../keywordBlocker/KeywordBlockerFragment.kt  |  29 ++
+ .../blockertools/shared/OverlapsFragment.kt   | 349 ++++++++++++++++++
+ .../iecal/curbox/ui/views/OverlapWeekView.kt  |  72 ++++
+ .../iecal/curbox/utils/AppScheduleUtils.kt    |  19 +
+ .../neth/iecal/curbox/utils/OverlapFinder.kt  | 335 +++++++++++++++++
+ .../layout/fragment_app_blocker_groups.xml    |  12 +
+ .../res/layout/fragment_keyword_blocker.xml   |  12 +
+ app/src/main/res/layout/fragment_overlaps.xml |  64 ++++
+ .../main/res/menu/menu_keyword_blocker.xml    |   4 +
+ app/src/main/res/values/overlap_strings.xml   |  39 ++
+ .../iecal/curbox/utils/OverlapFinderTest.kt   | 194 ++++++++++
+ 13 files changed, 1155 insertions(+)
+ create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/OverlapsFragment.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/ui/views/OverlapWeekView.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/utils/OverlapFinder.kt
+ create mode 100644 app/src/main/res/layout/fragment_overlaps.xml
+ create mode 100644 app/src/main/res/values/overlap_strings.xml
+ create mode 100644 app/src/test/java/neth/iecal/curbox/utils/OverlapFinderTest.kt
+
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/FragmentActivity.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/FragmentActivity.kt
+index c0daeed4..3e31e41d 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/activity/FragmentActivity.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/activity/FragmentActivity.kt
+@@ -115,6 +115,7 @@ class FragmentActivity : AppCompatActivity() {
+             ServiceProtectionFragment.FRAGMENT_ID,
+             SettingsChangeDelayFragment.FRAGMENT_ID,
+             neth.iecal.curbox.ui.fragments.main.reducers.advanced.UnlockGapFragment.FRAGMENT_ID,
++            neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment.FRAGMENT_ID,
+             CreateKeywordGroupFragment.FRAGMENT_ID -> {
+                 // Hide bottom nav for these standalone fragments
+                 bottomNav.visibility = android.view.View.GONE
+@@ -145,6 +146,7 @@ class FragmentActivity : AppCompatActivity() {
+                     ServiceProtectionFragment.FRAGMENT_ID -> ServiceProtectionFragment()
+                     SettingsChangeDelayFragment.FRAGMENT_ID -> SettingsChangeDelayFragment()
+                     neth.iecal.curbox.ui.fragments.main.reducers.advanced.UnlockGapFragment.FRAGMENT_ID -> neth.iecal.curbox.ui.fragments.main.reducers.advanced.UnlockGapFragment()
++                    neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment.FRAGMENT_ID -> neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment()
+                     else -> AccessibilityGuide()
+                 }
+                 fragment.arguments = intent.extras
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt
+index fab40f83..a3069fe0 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt
+@@ -64,6 +64,30 @@ class AppBlockerGroupsFragment : Fragment() {
+         tvEmptyState = view.findViewById(R.id.tv_empty_state)
+         fabAddGroup = view.findViewById(R.id.fab_add_group)
+ 
++        val overlapsButton = view.findViewById<com.google.android.material.button.MaterialButton>(R.id.btn_overlaps)
++        overlapsButton.setOnClickListener {
++            startActivity(Intent(requireContext(), FragmentActivity::class.java).apply {
++                putExtra("fragment", neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment.FRAGMENT_ID)
++                putExtra(
++                    neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment.ARG_SCOPE,
++                    neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment.SCOPE_APPS
++                )
++            })
++        }
++        viewLifecycleOwner.lifecycleScope.launch {
++            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
++                val count = try {
++                    neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment
++                        .conflictCount(requireContext().applicationContext, keywords = false)
++                } catch (e: kotlinx.coroutines.CancellationException) {
++                    throw e
++                } catch (e: Exception) {
++                    0
++                }
++                overlapsButton.text = if (count > 0) count.toString() else ""
++            }
++        }
++
+         view.findViewById<Button>(R.id.btn_help).setOnClickListener {
+             ViewUtils.showHelpPopup(it, "Block distracting apps and regain control over your screen time.", "https://curbox.app/docs/reducers/app-pause/")
+         }
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/KeywordBlockerFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/KeywordBlockerFragment.kt
+index 8cfb2351..5c930c4b 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/KeywordBlockerFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/keywordBlocker/KeywordBlockerFragment.kt
+@@ -12,6 +12,7 @@ import androidx.appcompat.widget.PopupMenu
+ import androidx.fragment.app.Fragment
+ import androidx.fragment.app.activityViewModels
+ import androidx.lifecycle.lifecycleScope
++import androidx.lifecycle.repeatOnLifecycle
+ import androidx.recyclerview.widget.DiffUtil
+ import androidx.recyclerview.widget.LinearLayoutManager
+ import androidx.recyclerview.widget.ListAdapter
+@@ -58,6 +59,20 @@ class KeywordBlockerFragment : Fragment() {
+         binding.btnMenu.setOnClickListener { view ->
+             showPopupMenu(view)
+         }
++        binding.btnOverlaps.setOnClickListener { openOverlaps() }
++        viewLifecycleOwner.lifecycleScope.launch {
++            viewLifecycleOwner.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
++                val count = try {
++                    neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment
++                        .conflictCount(requireContext().applicationContext, keywords = true)
++                } catch (e: kotlinx.coroutines.CancellationException) {
++                    throw e
++                } catch (e: Exception) {
++                    0
++                }
++                binding.btnOverlaps.text = if (count > 0) count.toString() else ""
++            }
++        }
+ 
+         binding.fabAddGroup.setOnClickListener {
+             val intent = Intent(requireContext(), FragmentActivity::class.java).apply {
+@@ -67,6 +82,16 @@ class KeywordBlockerFragment : Fragment() {
+         }
+     }
+ 
++    private fun openOverlaps() {
++        startActivity(Intent(requireContext(), FragmentActivity::class.java).apply {
++            putExtra("fragment", neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment.FRAGMENT_ID)
++            putExtra(
++                neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment.ARG_SCOPE,
++                neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.OverlapsFragment.SCOPE_KEYWORDS
++            )
++        })
++    }
++
+     private fun showPopupMenu(view: View) {
+         val popup = PopupMenu(requireContext(), view)
+         popup.menuInflater.inflate(R.menu.menu_keyword_blocker, popup.menu)
+@@ -82,6 +107,10 @@ class KeywordBlockerFragment : Fragment() {
+                     viewModel.setBlockAllExceptSupported(newValue)
+                     true
+                 }
++                R.id.menu_overlaps -> {
++                    openOverlaps()
++                    true
++                }
+                 R.id.menu_help -> {
+                     val url = "https://curbox.app/docs/reducers/keyword-blocker/"
+                     try {
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/OverlapsFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/OverlapsFragment.kt
+new file mode 100644
+index 00000000..1fa6de0e
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/OverlapsFragment.kt
+@@ -0,0 +1,349 @@
++package neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared
++
++import android.content.Context
++import android.content.Intent
++import android.graphics.Typeface
++import android.os.Bundle
++import android.view.LayoutInflater
++import android.view.View
++import android.view.ViewGroup
++import android.widget.LinearLayout
++import android.widget.TextView
++import androidx.core.content.edit
++import androidx.fragment.app.Fragment
++import androidx.lifecycle.lifecycleScope
++import com.google.android.material.button.MaterialButton
++import com.google.android.material.card.MaterialCardView
++import com.google.gson.Gson
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import neth.iecal.curbox.R
++import neth.iecal.curbox.data.models.Settings
++import neth.iecal.curbox.data.models.upgradeLegacyAppGroupConfigs
++import neth.iecal.curbox.data.models.upgradeLegacyKeywordGroupConfigs
++import neth.iecal.curbox.databinding.FragmentOverlapsBinding
++import neth.iecal.curbox.ui.activity.FragmentActivity
++import neth.iecal.curbox.ui.fragments.main.reducers.blockertools.appBlocker.CreateAppGroupFragment
++import neth.iecal.curbox.ui.fragments.main.reducers.blockertools.keywordBlocker.CreateKeywordGroupFragment
++import neth.iecal.curbox.ui.views.OverlapWeekView
++import neth.iecal.curbox.utils.DataStoreManager
++import neth.iecal.curbox.utils.ItemBlocks
++import neth.iecal.curbox.utils.LaunchableApps
++import neth.iecal.curbox.utils.Overlap
++import neth.iecal.curbox.utils.OverlapBlock
++import neth.iecal.curbox.utils.OverlapFinder
++import neth.iecal.curbox.utils.OverlapKind
++import neth.iecal.curbox.utils.withResolvedLinks
++
++/** Shows which blocks share apps or websites, what that does, and how to fix it. */
++class OverlapsFragment : Fragment() {
++    private var _binding: FragmentOverlapsBinding? = null
++    private val binding get() = _binding!!
++
++    private var overlaps: List<Overlap> = emptyList()
++    private var itemBlocks: List<ItemBlocks> = emptyList()
++    private var settings: Settings? = null
++    private var showKept = false
++    private val labels = java.util.concurrent.ConcurrentHashMap<String, String>()
++
++    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
++        _binding = FragmentOverlapsBinding.inflate(inflater, container, false)
++        return binding.root
++    }
++
++    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
++        super.onViewCreated(view, savedInstanceState)
++        binding.viewToggle.addOnButtonCheckedListener { _, _, isChecked -> if (isChecked) render() }
++    }
++
++    override fun onResume() {
++        super.onResume()
++        // Reload after coming back from a group editor
++        load()
++    }
++
++    private fun load() {
++        val keywordsFirst = arguments?.getString(ARG_SCOPE) == SCOPE_KEYWORDS
++        viewLifecycleOwner.lifecycleScope.launch {
++            val context = requireContext().applicationContext
++            val loaded = withContext(Dispatchers.Default) {
++                val data = loadOverlaps(context)
++                val found = data.overlaps.sortedWith(compareByDescending<Overlap> { it.isConflict }
++                    .thenBy { if (keywordsFirst) !it.first.isKeywordGroup else it.first.isKeywordGroup })
++                val items = OverlapFinder.appsInSeveralBlocks(data.editing.blockedAppGroups, data.blockable)
++                    .take(MAX_ITEM_ROWS)
++                // App names come from the package manager: read them off the main thread
++                val packages = items.map { it.item } +
++                    found.filterNot { it.first.isKeywordGroup }.flatMap { it.items + it.allAppsExcept.orEmpty() }
++                packages.distinct().forEach { pkg -> labels.getOrPut(pkg) { readLabel(context, pkg) } }
++                Triple(found, items, data.editing)
++            }
++            overlaps = loaded.first
++            itemBlocks = loaded.second
++            settings = loaded.third
++            if (_binding != null) render()
++        }
++    }
++
++    private fun render() {
++        val list = binding.overlapList
++        list.removeAllViews()
++        list.addView(note(getString(R.string.overlaps_delay_note)))
++        if (binding.viewToggle.checkedButtonId == R.id.btn_by_item) {
++            renderByItem(list)
++        } else {
++            renderByPair(list)
++        }
++    }
++
++    private fun renderByPair(list: LinearLayout) {
++        val kept = keptKeys()
++        val shown = overlaps.filter { showKept || dismissKey(it) !in kept }
++        val hiddenCount = overlaps.size - shown.size
++        if (overlaps.isEmpty()) list.addView(note(getString(R.string.overlaps_none)))
++        shown.forEach { list.addView(card(it)) }
++        if (hiddenCount > 0) {
++            list.addView(MaterialButton(requireContext(), null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
++                text = getString(R.string.overlaps_hidden, hiddenCount)
++                setOnClickListener {
++                    showKept = true
++                    render()
++                }
++            })
++        }
++    }
++
++    private fun renderByItem(list: LinearLayout) {
++        if (itemBlocks.isEmpty()) {
++            list.addView(note(getString(R.string.overlaps_none_by_item)))
++            return
++        }
++        itemBlocks.forEach { item ->
++            val card = baseCard()
++            val content = card.getChildAt(0) as LinearLayout
++            content.addView(text(label(item.item), bold = true))
++            content.addView(
++                text(getString(R.string.overlaps_item_order, item.blocks.joinToString(" → ") { it.name }))
++            )
++            list.addView(card)
++        }
++    }
++
++    private fun card(overlap: Overlap): View {
++        val card = baseCard()
++        val content = card.getChildAt(0) as LinearLayout
++        val firstName = overlap.first.name
++        val secondName = overlap.second?.name.orEmpty()
++        val badge = buildString {
++            append(getString(if (overlap.isConflict) R.string.overlaps_conflict else R.string.overlaps_info))
++            if (overlap.pending) append(" · ").append(getString(R.string.overlaps_pending))
++        }
++        content.addView(text(badge, small = true, bold = true))
++        val headline = if (overlap.allAppsExcept != null) {
++            getString(R.string.overlaps_kind_all_except, firstName, secondName)
++        } else when (overlap.kind) {
++            OverlapKind.DIFFERENT_RULES -> getString(R.string.overlaps_kind_different_rules, firstName, secondName, overlap.items.size)
++            OverlapKind.SAME_RULES -> getString(R.string.overlaps_kind_same_rules, firstName, secondName, overlap.items.size)
++            OverlapKind.ALLOWED_BUT_BLOCKED -> getString(R.string.overlaps_kind_allowed, firstName, secondName, overlap.items.size)
++            OverlapKind.LIKELY_SAME_SITES -> getString(R.string.overlaps_kind_likely_sites, firstName, secondName, overlap.items.size)
++            OverlapKind.PAUSED_STILL_BLOCKED -> getString(R.string.overlaps_kind_paused, firstName, secondName, overlap.items.size)
++            OverlapKind.NO_EFFECT -> getString(R.string.overlaps_kind_no_effect, firstName, overlap.items.joinToString(", "))
++        }
++        content.addView(text(headline, bold = true))
++        if (overlap.allAppsExcept != null) {
++            content.addView(text(getString(R.string.overlaps_all_except_items,
++                overlap.allAppsExcept.joinToString(", ") { label(it) }.ifEmpty { "-" }), small = true))
++        } else if (overlap.kind != OverlapKind.NO_EFFECT) {
++            content.addView(text(itemsText(overlap), small = true))
++        }
++        if (overlap.sharedHours.values.any { it.isNotEmpty() }) {
++            content.addView(OverlapWeekView(requireContext()).apply {
++                setHours(overlap.sharedHours)
++                setPadding(0, dp(8), 0, dp(4))
++            })
++        }
++        if (overlap.differences.isNotEmpty()) {
++            content.addView(text(getString(R.string.overlaps_differs, overlap.differences.joinToString(", ")), small = true))
++        }
++        if (overlap.linkedHours && overlap.second != null) {
++            content.addView(text(getString(R.string.overlaps_linked, secondName, firstName), small = true))
++        }
++        val shownFirst = overlap.shownFirst?.name ?: firstName
++        val other = if (shownFirst == firstName) secondName else firstName
++        val whatHappens = when (overlap.kind) {
++            OverlapKind.DIFFERENT_RULES, OverlapKind.LIKELY_SAME_SITES ->
++                getString(R.string.overlaps_what_happens_rules, shownFirst, other)
++            OverlapKind.SAME_RULES -> getString(R.string.overlaps_what_happens_same, shownFirst)
++            OverlapKind.ALLOWED_BUT_BLOCKED -> getString(R.string.overlaps_what_happens_allowed, firstName, secondName)
++            OverlapKind.PAUSED_STILL_BLOCKED -> getString(R.string.overlaps_what_happens_paused, firstName, secondName)
++            OverlapKind.NO_EFFECT -> getString(R.string.overlaps_what_happens_no_effect)
++        }
++        content.addView(text(whatHappens))
++        val fix = when (overlap.kind) {
++            OverlapKind.DIFFERENT_RULES, OverlapKind.SAME_RULES ->
++                if (overlap.first.isKeywordGroup) getString(R.string.overlaps_fix_sites) else getString(R.string.overlaps_fix_rules)
++            OverlapKind.LIKELY_SAME_SITES -> getString(R.string.overlaps_fix_sites)
++            OverlapKind.ALLOWED_BUT_BLOCKED -> getString(R.string.overlaps_fix_allowed, secondName)
++            OverlapKind.PAUSED_STILL_BLOCKED -> null
++            OverlapKind.NO_EFFECT -> getString(R.string.overlaps_fix_no_effect)
++        }
++        fix?.let { content.addView(text(it, small = true)) }
++
++        val buttons = LinearLayout(requireContext()).apply {
++            orientation = LinearLayout.HORIZONTAL
++            setPadding(0, dp(4), 0, 0)
++        }
++        listOfNotNull(overlap.first, overlap.second).forEach { block ->
++            buttons.addView(button(getString(R.string.overlaps_edit, block.name)) { openEditor(block) })
++        }
++        if (overlap.kind != OverlapKind.NO_EFFECT) {
++            buttons.addView(button(getString(R.string.overlaps_keep_both)) {
++                keep(overlap)
++                render()
++            })
++        }
++        content.addView(android.widget.HorizontalScrollView(requireContext()).apply { addView(buttons) })
++        return card
++    }
++
++    private fun itemsText(overlap: Overlap): String {
++        val names = overlap.items.map { if (overlap.first.isKeywordGroup) it else label(it) }
++        val shown = names.take(MAX_ITEMS).joinToString(", ")
++        return if (names.size > MAX_ITEMS) "$shown +${names.size - MAX_ITEMS}" else shown
++    }
++
++    private fun label(pkg: String): String = labels[pkg] ?: pkg
++
++    private fun openEditor(block: OverlapBlock) {
++        val fragmentId = if (block.isKeywordGroup) CreateKeywordGroupFragment.FRAGMENT_ID else CreateAppGroupFragment.FRAGMENT_ID
++        startActivity(Intent(requireContext(), FragmentActivity::class.java).apply {
++            putExtra("fragment", fragmentId)
++            putExtra("group_id", block.id)
++        })
++    }
++
++    // --- "Keep both": remembered until either block changes ---
++
++    private fun prefs() = requireContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++
++    private fun keptKeys(): Set<String> = keptKeys(requireContext())
++
++    private fun keep(overlap: Overlap) {
++        val current = settings ?: return
++        // Only findings that still exist are worth remembering
++        val live = overlaps.map { dismissKey(it, current) }.toSet()
++        prefs().edit { putStringSet(KEY_KEPT, keptKeys().filter { it in live }.toSet() + dismissKey(overlap, current)) }
++    }
++
++    private fun dismissKey(overlap: Overlap): String =
++        settings?.let { dismissKey(overlap, it) } ?: overlap.key
++
++    // --- views ---
++
++    private fun baseCard(): MaterialCardView = MaterialCardView(requireContext()).apply {
++        layoutParams = LinearLayout.LayoutParams(
++            ViewGroup.LayoutParams.MATCH_PARENT,
++            ViewGroup.LayoutParams.WRAP_CONTENT
++        ).apply { setMargins(0, dp(6), 0, dp(6)) }
++        addView(LinearLayout(requireContext()).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(dp(14), dp(12), dp(14), dp(10))
++        })
++    }
++
++    private fun text(value: String, small: Boolean = false, bold: Boolean = false): TextView =
++        TextView(requireContext()).apply {
++            text = value
++            setTextAppearance(
++                if (small) com.google.android.material.R.style.TextAppearance_Material3_BodySmall
++                else com.google.android.material.R.style.TextAppearance_Material3_BodyMedium
++            )
++            if (bold) setTypeface(typeface, Typeface.BOLD)
++            setPadding(0, dp(2), 0, dp(2))
++        }
++
++    private fun note(value: String): TextView = text(value, small = true).apply {
++        setPadding(0, dp(6), 0, dp(6))
++    }
++
++    private fun button(label: String, onClick: () -> Unit): MaterialButton =
++        MaterialButton(requireContext(), null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
++            text = label
++            isAllCaps = false
++            setOnClickListener { onClick() }
++        }
++
++    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
++
++    override fun onDestroyView() {
++        _binding = null
++        super.onDestroyView()
++    }
++
++    companion object {
++        const val FRAGMENT_ID = "overlaps"
++        const val ARG_SCOPE = "scope"
++        const val SCOPE_APPS = "apps"
++        const val SCOPE_KEYWORDS = "keywords"
++        private const val PREFS = "overlap_viewer"
++        private const val KEY_KEPT = "kept"
++        private const val MAX_ITEMS = 12
++        private const val MAX_ITEM_ROWS = 200
++
++        private class Loaded(val overlaps: List<Overlap>, val editing: Settings, val blockable: Set<String>)
++
++        /** Findings in the settings being edited, marked when they only exist in pending changes. */
++        private suspend fun loadOverlaps(context: Context): Loaded {
++            val store = DataStoreManager(context)
++            val editing = store.settingsForEditing.first().withResolvedLinks().upgraded()
++            val applied = store.settings.first().withResolvedLinks().upgraded()
++            val blockable = runCatching { LaunchableApps.blockable(context) }.getOrDefault(emptySet())
++            fun run(settings: Settings) = OverlapFinder.find(
++                settings.blockedAppGroups,
++                settings.keywordBlockerConfig.keywordGroups,
++                settings.keywordBlockerConfig.isActive,
++                blockable
++            )
++            return Loaded(OverlapFinder.markPending(run(editing), run(applied)), editing, blockable)
++        }
++
++        private fun Settings.upgraded(): Settings = copy(
++            blockedAppGroups = blockedAppGroups.upgradeLegacyAppGroupConfigs(),
++            keywordBlockerConfig = keywordBlockerConfig.upgradeLegacyKeywordGroupConfigs()
++        )
++
++        private fun readLabel(context: Context, pkg: String): String = runCatching {
++            val pm = context.packageManager
++            pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
++        }.getOrDefault(pkg)
++
++        private fun keptKeys(context: Context): Set<String> =
++            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getStringSet(KEY_KEPT, emptySet()).orEmpty()
++
++        /** The finding plus both blocks' current settings, so a change to either brings it back. */
++        private fun dismissKey(overlap: Overlap, settings: Settings): String {
++            val gson = Gson()
++            fun stateOf(block: OverlapBlock?): Int {
++                if (block == null) return 0
++                val group: Any? = if (block.isKeywordGroup) {
++                    settings.keywordBlockerConfig.keywordGroups.firstOrNull { it.id == block.id }
++                } else {
++                    settings.blockedAppGroups.firstOrNull { it.id == block.id }
++                }
++                return gson.toJson(group).hashCode()
++            }
++            return "${overlap.key}|${stateOf(overlap.first)}|${stateOf(overlap.second)}"
++        }
++
++        /** Conflicts not kept with "Keep both", for the badge on the list screens. */
++        suspend fun conflictCount(context: Context, keywords: Boolean): Int = withContext(Dispatchers.Default) {
++            val data = loadOverlaps(context)
++            val kept = keptKeys(context)
++            data.overlaps.count {
++                it.isConflict && it.first.isKeywordGroup == keywords && dismissKey(it, data.editing) !in kept
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/views/OverlapWeekView.kt b/app/src/main/java/neth/iecal/curbox/ui/views/OverlapWeekView.kt
+new file mode 100644
+index 00000000..c24da2c9
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/ui/views/OverlapWeekView.kt
+@@ -0,0 +1,72 @@
++package neth.iecal.curbox.ui.views
++
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Paint
++import android.graphics.RectF
++import android.util.AttributeSet
++import android.view.View
++import com.google.android.material.color.MaterialColors
++
++/** A 7 day by 24 hour strip that shades the hours two blocks share. Sunday is day 0. */
++class OverlapWeekView @JvmOverloads constructor(
++    context: Context,
++    attrs: AttributeSet? = null,
++    defStyleAttr: Int = 0
++) : View(context, attrs, defStyleAttr) {
++
++    private var hours: Map<Int, List<IntRange>> = emptyMap()
++    private val density = resources.displayMetrics.density
++    private val rowHeight = 7f * density
++    private val rowGap = 2f * density
++    private val labelWidth = 18f * density
++    private val rect = RectF()
++    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val sharedPaint = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        textSize = 8f * resources.displayMetrics.scaledDensity
++    }
++
++    init {
++        trackPaint.color = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurfaceVariant)
++        sharedPaint.color = MaterialColors.getColor(this, androidx.appcompat.R.attr.colorError)
++        labelPaint.color = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant)
++    }
++
++    fun setHours(hours: Map<Int, List<IntRange>>) {
++        this.hours = hours
++        invalidate()
++    }
++
++    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        val height = (7 * rowHeight + 6 * rowGap + paddingTop + paddingBottom).toInt()
++        setMeasuredDimension(
++            resolveSize(suggestedMinimumWidth, widthMeasureSpec),
++            resolveSize(height, heightMeasureSpec)
++        )
++    }
++
++    override fun onDraw(canvas: Canvas) {
++        super.onDraw(canvas)
++        val left = paddingLeft + labelWidth
++        val width = (this.width - paddingRight - left).coerceAtLeast(1f)
++        var top = paddingTop.toFloat()
++        for (day in 0..6) {
++            canvas.drawText(DAY_LETTERS[day], paddingLeft.toFloat(), top + rowHeight, labelPaint)
++            rect.set(left, top, left + width, top + rowHeight)
++            canvas.drawRect(rect, trackPaint)
++            hours[day].orEmpty().forEach { range ->
++                val start = left + width * range.first / MINUTES_PER_DAY
++                val end = left + width * (range.last + 1) / MINUTES_PER_DAY
++                rect.set(start, top, end.coerceAtLeast(start + density), top + rowHeight)
++                canvas.drawRect(rect, sharedPaint)
++            }
++            top += rowHeight + rowGap
++        }
++    }
++
++    private companion object {
++        const val MINUTES_PER_DAY = 24f * 60f
++        val DAY_LETTERS = listOf("S", "M", "T", "W", "T", "F", "S")
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/AppScheduleUtils.kt b/app/src/main/java/neth/iecal/curbox/utils/AppScheduleUtils.kt
+index 68eed034..869b75a7 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/AppScheduleUtils.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/AppScheduleUtils.kt
+@@ -111,3 +111,22 @@ private fun mergeRanges(ranges: List<MinuteRange>): List<MinuteRange> {
+     }
+     return merged
+ }
++
++/**
++ * The minutes of the week both schedules cover, per day (0 = Sunday), as merged
++ * minute-of-day ranges. Overnight hours count on the day they reach.
++ */
++fun AppTimeConfig.sharedWeeklyMinutes(other: AppTimeConfig): Map<Int, List<IntRange>> {
++    val own = weeklyRanges()
++    val theirs = other.weeklyRanges()
++    return (0..6).associateWith { day ->
++        val shared = own[day].orEmpty().flatMap { a ->
++            theirs[day].orEmpty().mapNotNull { b ->
++                val start = maxOf(a.start, b.start)
++                val end = minOf(a.end, b.end)
++                if (start < end) MinuteRange(start, end) else null
++            }
++        }
++        mergeRanges(shared).map { it.start until it.end }
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/OverlapFinder.kt b/app/src/main/java/neth/iecal/curbox/utils/OverlapFinder.kt
+new file mode 100644
+index 00000000..5e0c2f0a
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/utils/OverlapFinder.kt
+@@ -0,0 +1,335 @@
++package neth.iecal.curbox.utils
++
++import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
++import neth.iecal.curbox.data.models.AppGroup
++import neth.iecal.curbox.data.models.AppUsageConfig
++import neth.iecal.curbox.data.models.KeywordGroup
++import neth.iecal.curbox.data.models.UnlockWaitSettings
++
++/** A block an overlap is about. */
++data class OverlapBlock(
++    val id: String,
++    val name: String,
++    val isKeywordGroup: Boolean
++)
++
++enum class OverlapKind {
++    /** Two blocks share apps (or sites) during the same hours, with different unlock rules. */
++    DIFFERENT_RULES,
++    /** Two blocks share apps (or sites) during the same hours, with the same rules. */
++    SAME_RULES,
++    /** An app allowed in an "all apps except" block is still blocked by another block. */
++    ALLOWED_BUT_BLOCKED,
++    /** Keyword groups that probably catch the same pages (one's keyword matches the other's). */
++    LIKELY_SAME_SITES,
++    /** A block is paused, but another block still blocks the same apps. */
++    PAUSED_STILL_BLOCKED,
++    /** A keyword group has a setting only app groups use. */
++    NO_EFFECT
++}
++
++data class Overlap(
++    val kind: OverlapKind,
++    val first: OverlapBlock,
++    /** The other block, or null for findings about one block. */
++    val second: OverlapBlock?,
++    /** Shared package names or keywords. */
++    val items: List<String>,
++    /** The hours both blocks are on, per day (0 = Sunday), as minute-of-day ranges. */
++    val sharedHours: Map<Int, List<IntRange>> = emptyMap(),
++    /** Which unlock rules differ, as short labels ("unlock type", "usage limit", ...). */
++    val differences: List<String> = emptyList(),
++    /** The block whose warning shows first when both block the same app. */
++    val shownFirst: OverlapBlock? = null,
++    /** The second block follows the first one's hours (linked blocks), so they always overlap. */
++    val linkedHours: Boolean = false,
++    /** Only in settings that still wait out the settings change delay. */
++    val pending: Boolean = false,
++    /**
++     * Two "all apps except" groups share nearly every app, so [items] stays empty and this holds
++     * the apps either of them allows instead.
++     */
++    val allAppsExcept: List<String>? = null
++) {
++    val isConflict: Boolean
++        get() = kind == OverlapKind.DIFFERENT_RULES || kind == OverlapKind.ALLOWED_BUT_BLOCKED ||
++            (kind == OverlapKind.LIKELY_SAME_SITES && differences.isNotEmpty())
++
++    /** Stable for one pair and kind, so "Keep both" can be remembered until something changes. */
++    val key: String
++        get() = listOf(kind.name, first.id, second?.id.orEmpty(), items.sorted().joinToString(","))
++            .joinToString("|")
++}
++
++/** One app or site and the blocks that apply to it, in the order the blocker checks them. */
++data class ItemBlocks(
++    val item: String,
++    val blocks: List<OverlapBlock>
++)
++
++/**
++ * Finds blocks that share apps or websites. Pass groups with their linked hours resolved
++ * ([withResolvedLinks]) and [blockable], the apps an "all apps except" group can block.
++ * No Android code, so it is unit tested.
++ */
++object OverlapFinder {
++
++    fun find(
++        appGroups: List<AppGroup>,
++        keywordGroups: List<KeywordGroup>,
++        keywordBlockerActive: Boolean,
++        blockable: Set<String>,
++        /** For paused groups only. */
++        nowMs: Long = System.currentTimeMillis()
++    ): List<Overlap> {
++        val result = mutableListOf<Overlap>()
++        val members = appGroups.associate { it.id to blockedApps(it, appGroups, blockable) }
++        val active = appGroups.filter { it.isActive && it.config != null }
++        val order = blockerOrder(active)
++
++        for (i in active.indices) {
++            for (j in i + 1 until active.size) {
++                val a = active[i]
++                val b = active[j]
++                val bothAllExcept = a.allAppsExcept.enabled && b.allAppsExcept.enabled
++                val shared = members.getValue(a.id).intersect(members.getValue(b.id))
++                if (shared.isEmpty() && !bothAllExcept) continue
++                val hours = a.config!!.schedule.sharedWeeklyMinutes(b.config!!.schedule)
++                if (hours.values.all { it.isEmpty() }) continue
++                val differences = ruleDifferences(a, b)
++                val first = order.first { it.id == a.id || it.id == b.id }
++                result += Overlap(
++                    kind = if (differences.isEmpty()) OverlapKind.SAME_RULES else OverlapKind.DIFFERENT_RULES,
++                    first = a.block(),
++                    second = b.block(),
++                    items = if (bothAllExcept) emptyList() else shared.sorted(),
++                    sharedHours = hours,
++                    differences = differences,
++                    shownFirst = first.block(),
++                    linkedHours = isLinked(a.id, b.scheduleLink) || isLinked(b.id, a.scheduleLink),
++                    allAppsExcept = if (bothAllExcept) {
++                        (LinkedBlocksResolver.allowedPackages(a, appGroups) +
++                            LinkedBlocksResolver.allowedPackages(b, appGroups)).sorted()
++                    } else {
++                        null
++                    }
++                )
++            }
++        }
++
++        // Allowed in an "all apps except" group, but another group still blocks it
++        active.filter { it.allAppsExcept.enabled }.forEach { except ->
++            val allowed = LinkedBlocksResolver.allowedPackages(except, appGroups)
++            // Two "all apps except" groups are one finding above
++            active.filter { it.id != except.id && !it.allAppsExcept.enabled }.forEach { other ->
++                val stillBlocked = allowed.intersect(members.getValue(other.id))
++                if (stillBlocked.isEmpty()) return@forEach
++                val hours = except.config!!.schedule.sharedWeeklyMinutes(other.config!!.schedule)
++                if (hours.values.all { it.isEmpty() }) return@forEach
++                result += Overlap(
++                    kind = OverlapKind.ALLOWED_BUT_BLOCKED,
++                    first = except.block(),
++                    second = other.block(),
++                    items = stillBlocked.sorted(),
++                    sharedHours = hours
++                )
++            }
++        }
++
++        // A paused group's apps that another group still blocks
++        appGroups.filter { it.temporarilyDisabledUntilMs > nowMs }.forEach { paused ->
++            val pausedSchedule = paused.config?.schedule ?: return@forEach
++            active.filter { it.id != paused.id }.forEach { other ->
++                val still = members.getValue(paused.id).intersect(members.getValue(other.id))
++                if (still.isEmpty()) return@forEach
++                val hours = pausedSchedule.sharedWeeklyMinutes(other.config!!.schedule)
++                if (hours.values.all { it.isEmpty() }) return@forEach
++                result += Overlap(
++                    kind = OverlapKind.PAUSED_STILL_BLOCKED,
++                    first = paused.block(),
++                    second = other.block(),
++                    items = still.sorted(),
++                    sharedHours = hours
++                )
++            }
++        }
++
++        if (keywordBlockerActive) result += keywordOverlaps(keywordGroups)
++        keywordGroups.filter { keywordBlockerActive && it.isActive }.forEach { group ->
++            val ignored = buildList {
++                if (group.warningScreenConfig.isOnOpenConfig) add("show on each open")
++                if (UnlockWaitSettings.of(group.warningScreenConfig).enabled) add("cooldown and growing wait")
++            }
++            if (ignored.isNotEmpty()) {
++                result += Overlap(OverlapKind.NO_EFFECT, group.block(), null, ignored)
++            }
++        }
++        return result.sortedWith(compareByDescending<Overlap> { it.isConflict }.thenBy { it.kind.ordinal })
++    }
++
++    /** Marks findings that only exist once pending (delayed) changes apply. */
++    fun markPending(editing: List<Overlap>, applied: List<Overlap>): List<Overlap> {
++        val appliedKeys = applied.map { it.key }.toSet()
++        return editing.map { if (it.key in appliedKeys) it else it.copy(pending = true) }
++    }
++
++    /**
++     * Every app in more than one active app group, with its groups in the order the blocker
++     * checks them: "show on each open" groups first, then the order of the list.
++     */
++    fun appsInSeveralBlocks(appGroups: List<AppGroup>, blockable: Set<String>): List<ItemBlocks> {
++        val active = blockerOrder(appGroups.filter { it.isActive && it.config != null })
++        val byApp = linkedMapOf<String, MutableList<OverlapBlock>>()
++        active.forEach { group ->
++            blockedApps(group, appGroups, blockable).forEach { pkg ->
++                byApp.getOrPut(pkg) { mutableListOf() } += group.block()
++            }
++        }
++        // An app only "all apps except" groups share is every other app: not worth a row each
++        val listed = active.filterNot { it.allAppsExcept.enabled }
++            .flatMap { blockedApps(it, appGroups, blockable) }.toSet()
++        return byApp.filter { (pkg, blocks) -> blocks.size > 1 && pkg in listed }
++            .map { (pkg, blocks) -> ItemBlocks(pkg, blocks) }
++            .sortedWith(compareByDescending<ItemBlocks> { it.blocks.size }.thenBy { it.item })
++    }
++
++    fun blockedApps(group: AppGroup, appGroups: List<AppGroup>, blockable: Set<String>): Set<String> =
++        if (group.allAppsExcept.enabled) {
++            blockable - LinkedBlocksResolver.allowedPackages(group, appGroups)
++        } else {
++            group.selectedPackages.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
++        }
++
++    private fun blockerOrder(groups: List<AppGroup>): List<AppGroup> =
++        groups.filter { it.warningScreenConfig.isOnOpenConfig } +
++            groups.filterNot { it.warningScreenConfig.isOnOpenConfig }
++
++    private fun keywordOverlaps(keywordGroups: List<KeywordGroup>): List<Overlap> {
++        val active = keywordGroups.filter { it.isActive && it.config != null }
++        val result = mutableListOf<Overlap>()
++        for (i in active.indices) {
++            for (j in i + 1 until active.size) {
++                val a = active[i]
++                val b = active[j]
++                val hours = a.config!!.schedule.sharedWeeklyMinutes(b.config!!.schedule)
++                if (hours.values.all { it.isEmpty() }) continue
++                val sameKeywords = normalized(a.selectedKeywords).intersect(normalized(b.selectedKeywords))
++                val likely = if (sameKeywords.isEmpty()) likelySameSites(a, b) else emptySet()
++                val items = sameKeywords + likely
++                if (items.isEmpty()) continue
++                // The keyword blocker reads neither "on each open" nor the unlock waits
++                val differences = warningDifferences(a.warningScreenConfig, b.warningScreenConfig, forKeywords = true) +
++                    usageDifference(a.config.usage, b.config.usage)
++                result += Overlap(
++                    kind = when {
++                        sameKeywords.isEmpty() -> OverlapKind.LIKELY_SAME_SITES
++                        differences.isEmpty() -> OverlapKind.SAME_RULES
++                        else -> OverlapKind.DIFFERENT_RULES
++                    },
++                    first = a.block(),
++                    second = b.block(),
++                    items = items.sorted(),
++                    sharedHours = hours,
++                    differences = differences,
++                    // Keyword groups block in list order
++                    shownFirst = a.block(),
++                    linkedHours = isLinked(a.id, b.scheduleLink) || isLinked(b.id, a.scheduleLink)
++                )
++            }
++        }
++        return result
++    }
++
++    private fun isLinked(id: String, link: neth.iecal.curbox.data.models.ScheduleLink): Boolean =
++        link.sources.any { it.id == id }
++
++    /** One group's plain keywords that the other group's patterns match. */
++    private fun likelySameSites(a: KeywordGroup, b: KeywordGroup): Set<String> {
++        val aPatterns = KeywordMatcher.compileKeywords(a.selectedKeywords)
++        val bPatterns = KeywordMatcher.compileKeywords(b.selectedKeywords)
++        val fromA = normalized(a.selectedKeywords).filter { isPlain(it) && KeywordMatcher.matchesPatterns(bPatterns, it) }
++        val fromB = normalized(b.selectedKeywords).filter { isPlain(it) && KeywordMatcher.matchesPatterns(aPatterns, it) }
++        return (fromA + fromB).toSet()
++    }
++
++    private fun isPlain(keyword: String): Boolean = keyword.none { it in "*?[](){}|^$\\" }
++
++    private fun normalized(keywords: List<String>): Set<String> =
++        keywords.map {
++            it.trim().lowercase()
++                .removePrefix("https://").removePrefix("http://").removePrefix("www.")
++                .trimEnd('/')
++        }.filter { it.isNotEmpty() }.toSet()
++
++    /** Unlock rules that differ between two app groups that block the same apps. */
++    fun ruleDifferences(a: AppGroup, b: AppGroup): List<String> {
++        val onOpenA = a.warningScreenConfig.isOnOpenConfig
++        val onOpenB = b.warningScreenConfig.isOnOpenConfig
++        // "On each open" groups never count usage; that difference is named on its own
++        val usage = if (!onOpenA && !onOpenB) {
++            usageDifference(a.config?.usage, b.config?.usage)
++        } else {
++            emptyList()
++        }
++        return warningDifferences(a.warningScreenConfig, b.warningScreenConfig) + usage +
++            if (a.quickBrowser != b.quickBrowser) listOf("quick browser windows") else emptyList()
++    }
++
++    /** Compares the whole week, so the answer does not change with the weekday. */
++    private fun usageDifference(a: AppUsageConfig?, b: AppUsageConfig?): List<String> {
++        fun limits(usage: AppUsageConfig?): List<Long> = when {
++            usage == null -> List(7) { 0L }
++            usage.isDailyUniform -> List(7) { usage.uniformLimit }
++            else -> List(7) { usage.dailyLimits.getOrElse(it) { 0L } }
++        }
++        val limitsA = limits(a)
++        val limitsB = limits(b)
++        return when {
++            limitsA == limitsB -> emptyList()
++            limitsA.zip(limitsB).any { (x, y) -> (x <= 0L) != (y <= 0L) } -> listOf("always blocked vs usage limit")
++            else -> listOf("usage limit")
++        }
++    }
++
++    private fun warningDifferences(
++        a: AppBlockerWarningScreenConfig,
++        b: AppBlockerWarningScreenConfig,
++        forKeywords: Boolean = false
++    ): List<String> =
++        buildList {
++            if (unlockType(a) != unlockType(b)) add("unlock type (${unlockType(a)} vs ${unlockType(b)})")
++            if (a.isWarningDialogHidden != b.isWarningDialogHidden) add("warning screen hidden")
++            if (!forKeywords && a.isOnOpenConfig != b.isOnOpenConfig) add("show on each open")
++            val onOpen = !forKeywords && (a.isOnOpenConfig || b.isOnOpenConfig)
++            if (a.timeInterval != b.timeInterval && !onOpen) add("unlock length")
++            if (a.proceedDelayInSecs != b.proceedDelayInSecs) add("wait before Proceed")
++            if (a.askIntent != b.askIntent) add("asks for an intent")
++            // The wait before Proceed is compared above; this is the cooldown and the growth
++            val waitA = UnlockWaitSettings.of(a)
++            val waitB = UnlockWaitSettings.of(b)
++            if (!forKeywords && (waitA.enabled || waitB.enabled) &&
++                waitA.copy(entryBaseSecs = 0) != waitB.copy(entryBaseSecs = 0)
++            ) {
++                add("cooldown and growing wait")
++            }
++            if (a.proceedLimitEnabled != b.proceedLimitEnabled ||
++                (a.proceedLimitEnabled && (a.allowedProceeds != b.allowedProceeds || a.proceedsTimeWindowMn != b.proceedsTimeWindowMn))
++            ) {
++                add("unlock limit")
++            }
++        }
++
++    fun unlockType(config: AppBlockerWarningScreenConfig): String = when {
++        config.isProceedDisabled -> "never"
++        config.isQrUnlockRequirementEnabled -> "QR"
++        config.isNfcUnlockRequirementEnabled -> "NFC"
++        config.isTypingRequirementEnabled -> "typing"
++        config.isIntentRequirementEnabled -> "intent"
++        config.isAdaptiveMathRequirementEnabled -> "math"
++        config.externalUnlockCondition != null -> "external"
++        else -> "wait"
++    }
++
++    private fun AppGroup.block() = OverlapBlock(id, name, isKeywordGroup = false)
++    private fun KeywordGroup.block() = OverlapBlock(id, name, isKeywordGroup = true)
++}
+diff --git a/app/src/main/res/layout/fragment_app_blocker_groups.xml b/app/src/main/res/layout/fragment_app_blocker_groups.xml
+index 922d794a..7bf60d0d 100644
+--- a/app/src/main/res/layout/fragment_app_blocker_groups.xml
++++ b/app/src/main/res/layout/fragment_app_blocker_groups.xml
+@@ -55,6 +55,18 @@
+         app:layout_constraintEnd_toEndOf="parent"
+         app:tint="?attr/colorPrimary" />
+ 
++    <Button
++        android:id="@+id/btn_overlaps"
++        style="@style/Widget.Material3.Button.TextButton.Icon"
++        android:layout_width="wrap_content"
++        android:layout_height="50dp"
++        android:contentDescription="@string/overlaps_title"
++        android:minWidth="50dp"
++        app:icon="@drawable/baseline_warning_24"
++        app:layout_constraintBottom_toBottomOf="@+id/textView"
++        app:layout_constraintEnd_toStartOf="@+id/btn_help"
++        app:layout_constraintTop_toTopOf="@+id/textView" />
++
+     <Button
+         android:id="@+id/btn_help"
+         style="@style/Widget.Material3.Button.IconButton"
+diff --git a/app/src/main/res/layout/fragment_keyword_blocker.xml b/app/src/main/res/layout/fragment_keyword_blocker.xml
+index 36508016..a40d9b8d 100644
+--- a/app/src/main/res/layout/fragment_keyword_blocker.xml
++++ b/app/src/main/res/layout/fragment_keyword_blocker.xml
+@@ -17,6 +17,18 @@
+         app:layout_constraintStart_toStartOf="parent"
+         app:layout_constraintTop_toTopOf="parent" />
+ 
++    <Button
++        android:id="@+id/btn_overlaps"
++        style="@style/Widget.Material3.Button.TextButton.Icon"
++        android:layout_width="wrap_content"
++        android:layout_height="48dp"
++        android:contentDescription="@string/overlaps_title"
++        android:minWidth="48dp"
++        app:icon="@drawable/baseline_warning_24"
++        app:layout_constraintBottom_toBottomOf="@+id/tv_title"
++        app:layout_constraintEnd_toStartOf="@+id/btn_menu"
++        app:layout_constraintTop_toTopOf="@+id/tv_title" />
++
+     <ImageButton
+         android:id="@+id/btn_menu"
+         android:layout_width="48dp"
+diff --git a/app/src/main/res/layout/fragment_overlaps.xml b/app/src/main/res/layout/fragment_overlaps.xml
+new file mode 100644
+index 00000000..39684dc4
+--- /dev/null
++++ b/app/src/main/res/layout/fragment_overlaps.xml
+@@ -0,0 +1,64 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent"
++    android:background="?attr/colorSurface"
++    android:orientation="vertical"
++    android:paddingHorizontal="16dp">
++
++    <TextView
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="48dp"
++        android:text="@string/overlaps_title"
++        android:textSize="25sp"
++        android:textStyle="bold" />
++
++    <TextView
++        style="@style/TextAppearance.Material3.BodyMedium"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="8dp"
++        android:text="@string/overlaps_desc" />
++
++    <com.google.android.material.button.MaterialButtonToggleGroup
++        android:id="@+id/view_toggle"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="12dp"
++        android:layout_marginBottom="8dp"
++        app:checkedButton="@+id/btn_by_pair"
++        app:singleSelection="true"
++        app:selectionRequired="true">
++
++        <Button
++            android:id="@+id/btn_by_pair"
++            style="?attr/materialButtonOutlinedStyle"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_weight="1"
++            android:text="@string/overlaps_by_pair" />
++
++        <Button
++            android:id="@+id/btn_by_item"
++            style="?attr/materialButtonOutlinedStyle"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_weight="1"
++            android:text="@string/overlaps_by_item" />
++    </com.google.android.material.button.MaterialButtonToggleGroup>
++
++    <ScrollView
++        android:layout_width="match_parent"
++        android:layout_height="0dp"
++        android:layout_weight="1">
++
++        <LinearLayout
++            android:id="@+id/overlap_list"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:orientation="vertical"
++            android:paddingBottom="48dp" />
++    </ScrollView>
++</LinearLayout>
+diff --git a/app/src/main/res/menu/menu_keyword_blocker.xml b/app/src/main/res/menu/menu_keyword_blocker.xml
+index 0f70b942..7b76d17c 100644
+--- a/app/src/main/res/menu/menu_keyword_blocker.xml
++++ b/app/src/main/res/menu/menu_keyword_blocker.xml
+@@ -6,6 +6,10 @@
+         android:title="@string/block_all_browsers_except_supported_ones"
+         android:checkable="true"
+         app:showAsAction="never" />
++    <item
++        android:id="@+id/menu_overlaps"
++        android:title="@string/overlaps_menu"
++        app:showAsAction="never" />
+     <item
+         android:id="@+id/menu_help"
+         android:title="@string/help"
+diff --git a/app/src/main/res/values/overlap_strings.xml b/app/src/main/res/values/overlap_strings.xml
+new file mode 100644
+index 00000000..12860cbf
+--- /dev/null
++++ b/app/src/main/res/values/overlap_strings.xml
+@@ -0,0 +1,39 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Strings for the overlap viewer patch (curbox-patcher), kept apart so other patches to
++     strings.xml still apply cleanly. -->
++<resources>
++    <string name="overlaps_title">Overlaps</string>
++    <string name="overlaps_menu">Show overlaps</string>
++    <string name="overlaps_desc">An app or website in several blocks is blocked if any of them blocks it. Each block keeps its own unlock, usage limit, warning and waits, so unlocking one still leaves the others blocking.</string>
++    <string name="overlaps_by_pair">By block pair</string>
++    <string name="overlaps_by_item">By app</string>
++    <string name="overlaps_none">No overlaps. Every app and website belongs to one block at a time.</string>
++    <string name="overlaps_none_by_item">No app is in more than one block.</string>
++    <string name="overlaps_delay_note">Fixes that loosen a block (removing apps, shorter hours) wait out your settings change delay.</string>
++    <string name="overlaps_conflict">Conflict</string>
++    <string name="overlaps_info">Overlap</string>
++    <string name="overlaps_pending">Waiting for the settings change delay</string>
++    <string name="overlaps_kind_different_rules">%1$s and %2$s block the same %3$d items at the same time, with different rules.</string>
++    <string name="overlaps_kind_same_rules">%1$s and %2$s block the same %3$d items at the same time, with the same rules.</string>
++    <string name="overlaps_kind_allowed">%3$d apps allowed in %1$s are still blocked by %2$s.</string>
++    <string name="overlaps_kind_likely_sites">%1$s and %2$s probably catch the same websites (%3$d keywords).</string>
++    <string name="overlaps_kind_paused">%1$s is paused, but %2$s still blocks %3$d of its apps.</string>
++    <string name="overlaps_kind_no_effect">%1$s has settings that only app groups use: %2$s.</string>
++    <string name="overlaps_differs">Differs: %1$s.</string>
++    <string name="overlaps_what_happens_rules">What happens: %1$s\'s warning shows first. Unlocking it leaves %2$s blocking these, and its own warning shows next. Usage counts toward both.</string>
++    <string name="overlaps_what_happens_same">What happens: %1$s\'s warning shows first. Each block still needs its own unlock, and usage counts toward both.</string>
++    <string name="overlaps_what_happens_allowed">What happens: allowing an app in %1$s only takes it out of %1$s. %2$s still blocks it during its hours.</string>
++    <string name="overlaps_what_happens_paused">What happens: pausing %1$s does not pause %2$s.</string>
++    <string name="overlaps_what_happens_no_effect">What happens: the keyword blocker ignores these, so they do nothing here.</string>
++    <string name="overlaps_linked">%1$s follows %2$s\'s hours, so they always overlap.</string>
++    <string name="overlaps_fix_rules">To fix: keep these apps in one block, or give both blocks the same unlock rules.</string>
++    <string name="overlaps_fix_allowed">To fix: remove these apps from %1$s, or allow them there too if you meant to.</string>
++    <string name="overlaps_fix_sites">To fix: keep each website in one keyword group.</string>
++    <string name="overlaps_fix_no_effect">To fix: turn these off in the group\'s warning screen.</string>
++    <string name="overlaps_edit">Edit %1$s</string>
++    <string name="overlaps_keep_both">Keep both</string>
++    <string name="overlaps_hidden">%1$d kept as they are. Show them</string>
++    <string name="overlaps_kind_all_except">%1$s and %2$s both block all apps except a few, at the same time.</string>
++    <string name="overlaps_all_except_items">Both block all apps, except: %1$s</string>
++    <string name="overlaps_item_order">Checked in this order: %1$s</string>
++</resources>
+diff --git a/app/src/test/java/neth/iecal/curbox/utils/OverlapFinderTest.kt b/app/src/test/java/neth/iecal/curbox/utils/OverlapFinderTest.kt
+new file mode 100644
+index 00000000..d81ff4a7
+--- /dev/null
++++ b/app/src/test/java/neth/iecal/curbox/utils/OverlapFinderTest.kt
+@@ -0,0 +1,194 @@
++package neth.iecal.curbox.utils
++
++import neth.iecal.curbox.data.models.AllAppsExceptConfig
++import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
++import neth.iecal.curbox.data.models.AppGroup
++import neth.iecal.curbox.data.models.AppGroupConfig
++import neth.iecal.curbox.data.models.AppTimeConfig
++import neth.iecal.curbox.data.models.AppUsageConfig
++import neth.iecal.curbox.data.models.KeywordGroup
++import neth.iecal.curbox.data.models.TimeInterval
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class OverlapFinderTest {
++    private val day = AppTimeConfig(isEveryday = true, everydayIntervals = mutableListOf(TimeInterval(9, 0, 17, 0)))
++    private val night = AppTimeConfig(isEveryday = true, everydayIntervals = mutableListOf(TimeInterval(22, 0, 2, 0)))
++    private val blockable = setOf("ig", "x", "yt", "mail", "maps")
++
++    private fun group(
++        id: String,
++        apps: List<String>,
++        schedule: AppTimeConfig = day,
++        warning: AppBlockerWarningScreenConfig = AppBlockerWarningScreenConfig(),
++        limit: Long = 0L,
++        allExcept: AllAppsExceptConfig = AllAppsExceptConfig()
++    ) = AppGroup(
++        id = id,
++        name = id,
++        selectedPackages = apps,
++        isActive = true,
++        config = AppGroupConfig(schedule = schedule, usage = AppUsageConfig(uniformLimit = limit)),
++        warningScreenConfig = warning,
++        allAppsExcept = allExcept
++    )
++
++    private fun find(vararg groups: AppGroup) =
++        OverlapFinder.find(groups.toList(), emptyList(), false, blockable)
++
++    @Test
++    fun sharedAppsAtTheSameTimeWithDifferentRulesAreAConflict() {
++        val result = find(
++            group("social", listOf("ig", "x")),
++            group("focus", listOf("x", "yt"), warning = AppBlockerWarningScreenConfig(isNfcUnlockRequirementEnabled = true))
++        )
++        assertEquals(1, result.size)
++        val overlap = result.single()
++        assertEquals(OverlapKind.DIFFERENT_RULES, overlap.kind)
++        assertTrue(overlap.isConflict)
++        assertEquals(listOf("x"), overlap.items)
++        assertTrue(overlap.differences.any { it.startsWith("unlock type") })
++        assertEquals(listOf(540 until 1020), overlap.sharedHours[1])
++    }
++
++    @Test
++    fun sameRulesAreOnlyAnOverlap() {
++        val overlap = find(group("a", listOf("ig")), group("b", listOf("ig"))).single()
++        assertEquals(OverlapKind.SAME_RULES, overlap.kind)
++        assertFalse(overlap.isConflict)
++    }
++
++    @Test
++    fun differentHoursDoNotOverlap() {
++        assertTrue(find(group("a", listOf("ig")), group("b", listOf("ig"), schedule = night)).isEmpty())
++    }
++
++    @Test
++    fun onEachOpenGroupsShowTheirWarningFirst() {
++        val onOpen = AppBlockerWarningScreenConfig(isOnOpenConfig = true)
++        val overlap = find(group("a", listOf("ig")), group("b", listOf("ig"), warning = onOpen)).single()
++        assertEquals("b", overlap.shownFirst?.id)
++    }
++
++    @Test
++    fun allAppsExceptGroupsShareWhatTheyReallyBlock() {
++        val except = group("except", emptyList(), allExcept = AllAppsExceptConfig(enabled = true, allowedPackages = listOf("mail", "maps")))
++        val social = group("social", listOf("ig", "mail"), limit = 30)
++        val result = find(except, social)
++        // "ig" is blocked by both
++        val shared = result.single { it.kind == OverlapKind.DIFFERENT_RULES }
++        assertEquals(listOf("ig"), shared.items)
++        assertTrue(shared.differences.contains("always blocked vs usage limit"))
++        // "mail" is allowed in the except group but social still blocks it
++        val allowed = result.single { it.kind == OverlapKind.ALLOWED_BUT_BLOCKED }
++        assertEquals(listOf("mail"), allowed.items)
++        assertEquals("except", allowed.first.id)
++    }
++
++    @Test
++    fun appsInSeveralBlocksListsTheBlockerOrder() {
++        val onOpen = AppBlockerWarningScreenConfig(isOnOpenConfig = true)
++        val items = OverlapFinder.appsInSeveralBlocks(
++            listOf(group("a", listOf("ig", "x")), group("b", listOf("ig"), warning = onOpen)),
++            blockable
++        )
++        assertEquals(1, items.size)
++        assertEquals(listOf("b", "a"), items.single().blocks.map { it.id })
++    }
++
++    @Test
++    fun keywordGroupsWithTheSameOrMatchingKeywordsOverlap() {
++        fun keywords(id: String, words: List<String>) = KeywordGroup(
++            id = id, name = id, selectedKeywords = words, isActive = true,
++            config = AppGroupConfig(schedule = day)
++        )
++        val same = OverlapFinder.find(
++            emptyList(),
++            listOf(keywords("a", listOf("https://www.youtube.com/")), keywords("b", listOf("youtube.com"))),
++            keywordBlockerActive = true,
++            blockable = emptySet()
++        ).single()
++        assertEquals(OverlapKind.SAME_RULES, same.kind)
++        assertEquals(listOf("youtube.com"), same.items)
++
++        val likely = OverlapFinder.find(
++            emptyList(),
++            listOf(keywords("a", listOf("youtube")), keywords("b", listOf("m.youtube.com"))),
++            keywordBlockerActive = true,
++            blockable = emptySet()
++        )
++        assertEquals(OverlapKind.LIKELY_SAME_SITES, likely.single().kind)
++    }
++
++    @Test
++    fun pendingFindingsAreMarked() {
++        val applied = find(group("a", listOf("ig")), group("b", listOf("x")))
++        val editing = find(group("a", listOf("ig")), group("b", listOf("ig")))
++        assertTrue(OverlapFinder.markPending(editing, applied).single().pending)
++        assertFalse(OverlapFinder.markPending(editing, editing).single().pending)
++    }
++
++    @Test
++    fun twoAllAppsExceptGroupsAreOneFinding() {
++        val e1 = group("e1", emptyList(), allExcept = AllAppsExceptConfig(enabled = true, allowedPackages = listOf("mail")))
++        val e2 = group("e2", emptyList(), allExcept = AllAppsExceptConfig(enabled = true, allowedPackages = listOf("maps")))
++        val result = find(e1, e2)
++        assertEquals(1, result.size)
++        assertEquals(emptyList<String>(), result.single().items)
++        assertEquals(listOf("mail", "maps"), result.single().allAppsExcept)
++        // By app lists nothing that only the two "all apps except" groups share
++        assertTrue(OverlapFinder.appsInSeveralBlocks(listOf(e1, e2), blockable).isEmpty())
++    }
++
++    @Test
++    fun waitsThatAreOffDoNotCountAsDifferent() {
++        val legacy = AppBlockerWarningScreenConfig(unlockGapStartMn = 1, unlockGapMaxMn = 30)
++        val current = AppBlockerWarningScreenConfig(unlockWaitModel = 1)
++        val overlap = find(group("a", listOf("ig"), warning = legacy), group("b", listOf("ig"), warning = current)).single()
++        assertEquals(OverlapKind.SAME_RULES, overlap.kind)
++    }
++
++    @Test
++    fun usageLimitsCompareTheWholeWeek() {
++        val perDay = AppGroupConfig(
++            schedule = day,
++            usage = AppUsageConfig(isDailyUniform = false, dailyLimits = LongArray(7) { if (it == 3) 0L else 30L })
++        )
++        val a = group("a", listOf("ig"), limit = 30).copy(config = perDay)
++        val b = group("b", listOf("ig"), limit = 30)
++        assertTrue(find(a, b).single().differences.contains("always blocked vs usage limit"))
++    }
++
++    @Test
++    fun keywordGroupsIgnoreAppOnlySettings() {
++        fun keywords(id: String, warning: AppBlockerWarningScreenConfig) = KeywordGroup(
++            id = id, name = id, selectedKeywords = listOf("reddit.com"), isActive = true,
++            config = AppGroupConfig(schedule = day), warningScreenConfig = warning
++        )
++        val result = OverlapFinder.find(
++            emptyList(),
++            listOf(keywords("a", AppBlockerWarningScreenConfig(isOnOpenConfig = true)), keywords("b", AppBlockerWarningScreenConfig())),
++            keywordBlockerActive = true,
++            blockable = emptySet()
++        )
++        assertEquals(OverlapKind.SAME_RULES, result.single { it.second != null }.kind)
++        // The setting itself is reported as having no effect
++        assertTrue(result.any { it.kind == OverlapKind.NO_EFFECT })
++        // With the keyword blocker off nothing is reported
++        assertTrue(
++            OverlapFinder.find(emptyList(), listOf(keywords("a", AppBlockerWarningScreenConfig(isOnOpenConfig = true))), false, emptySet()).isEmpty()
++        )
++    }
++
++    @Test
++    fun pausedGroupsOnlyCountDuringSharedHours() {
++        val paused = group("p", listOf("ig")).copy(isActive = false, temporarilyDisabledUntilMs = 10_000L)
++        assertTrue(find(paused, group("n", listOf("ig"), schedule = night)).none { it.kind == OverlapKind.PAUSED_STILL_BLOCKED })
++        assertTrue(
++            OverlapFinder.find(listOf(paused, group("d", listOf("ig"))), emptyList(), false, blockable, nowMs = 0L)
++                .any { it.kind == OverlapKind.PAUSED_STILL_BLOCKED }
++        )
++    }
++}
+-- 
+2.43.0
+
