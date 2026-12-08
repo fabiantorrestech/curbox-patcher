@@ -1,12 +1,13 @@
 # curbox-patcher
 
-Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with seven extra patches:
+Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with eight extra patches:
 
 - **Grayscale: Curbox only switches off a grayscale filter it switched on itself.** Filters that you or another app (such as GrayScaler+) turn on are left alone. With no grayscale groups, or all groups disabled, Curbox never changes the grayscale setting.
 - **Firefox: links opened from another app are checked right away.** In stock Curbox, a link opened in Firefox from a text or chat showed its first page unblocked, and the block only came on the first tap inside the page.
 - **Unlock waits: a growing wait between app unlocks, plus an emergency password.** After an app group unlock ends, the next unlock waits 1 minute, then 2, then 3 and so on (you pick the numbers per group). The waits start over at your "day end" time, set per weekday. An optional emergency password unlocks right away a few times a day. Optionally, the wait before Proceed starts over if the screen turns off, so you can't lock the phone and come back to a ready button.
 - **Quick browser windows: a blocked browser still opens sign in tabs and web apps.** When an app opens a small browser window (a Custom Tab, for example to sign in to AXS or Facebook) or you open an installed web app, Curbox lets it through. The full browser window stays blocked. Per app group you choose which apps may open these windows: all apps (default), only the ones you pick, or all except the ones you pick.
 - **Linked blocks: a block can use other blocks' hours, and an app group can block all apps except a few.** Give a block "Same hours as Work, Night" and it is on whenever any of those blocks is, and follows them when you change their times. App and keyword (website) blocks can use each other's hours. An app group can also block every app except the ones you allow, or except the apps in groups you pick.
+- **Unlock intent: say what you're opening an app for, and see it on the gentle prompt.** A group with the plain "Wait" unlock can also ask for your intent (40 characters by default, you pick the number). Your intent then shows on top of the gentle prompt while the unlock lasts, next to the prompt's own message. Gentle prompts can now also target whole app groups and keyword (website) groups, not just single apps.
 - **Privacy: browsing data stays out of diagnostic logs.** Crash logs and Android log messages keep only the error type and where it happened, not error messages, script output, active intents or the websites you visited.
 - **Memory: frequent blocker restarts no longer crash Curbox.** Android keeps every ended blocker service in memory, so many restarts in a row (for example from automation tools that read the screen, like `uiautomator dump`) ran Curbox out of memory. The blocker process now restarts itself after three of them.
 
@@ -152,6 +153,26 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
   - A synced device on an older build drops the new fields. That weaker change waits out the settings change delay like any other.
 - **Checked:** unit tests and an fdroid build with all seven patches. Not yet checked on a phone.
 
+### What the unlock intent patch changes
+
+- **Why.** Stock Curbox has an "Unlock requires stating an intent" challenge, but only as its own unlock type: it can't be combined with the plain wait, its minimum is 1 character, and on the gentle prompt the intent *replaces* the prompt's message. Gentle prompts could only target single apps, not app groups or keyword (website) groups.
+- **Also ask for my intent.** In Configure Warning Screen, the **Wait** unlock has a new **Also ask for my intent** switch. After the wait, you type what you're opening the app for, and Proceed only works once it is long enough. The length uses the existing **Intent unlock length** setting, shown under the switch.
+- **40 characters by default.** New groups start at 40. A group that never asked for an intent (stock Curbox stored 1) also starts at 40 when you turn the question on. You can set any number from 1 up. A group already using the stock intent challenge keeps its length.
+- **The intent goes on the gentle prompt, next to its message.** While the unlock lasts:
+  - In an app the prompt targets: `Your intent: …` on top, then the prompt's own message. Put `{intent}` in the message to place it yourself.
+  - In an app the prompt doesn't target (or with gentle prompts off): `Your intent: …` and today's use of the app, like stock Curbox.
+  - **Which screens.** An app group unlock's intent shows on every app in that group. A keyword group unlock's intent shows in any browser while it is on a website of that group.
+  - **How long.** For a timed unlock, its length. For "on each open", until you leave the group's apps (the share sheet and permission prompts don't count as leaving). A new intent for the same group replaces the old one.
+- **Gentle prompts for groups.** Gentle Prompts has a new **Target groups** section with **App groups (n)** and **Website groups (n)**. A picked app group gets the prompt on all its apps, and a picked keyword group gets it in any browser on a website its keywords match. Groups count whether they are on or off. Picked apps still work as before.
+- **Settings change delay:** turning the question off, making it shorter, or unpicking a target group count as weaker changes and wait out the delay. Turning the question on, a longer minimum, or more groups apply right away.
+- **Stored data:** new fields with defaults, so old settings and backups still load: `askIntentOnWait` on each warning screen, and `selectedAppGroupIds` and `selectedKeywordGroupIds` on the gentle prompt. `minIntentLength` now defaults to 40 (only affects settings without the field). No database change.
+- **Files:** new `StatedIntent.kt` (rules only, unit tested in `StatedIntentTest.kt`) and `values/unlock_intent_strings.xml`. Small edits to `MindfulMessage.kt`, `WarningActivity.kt`, `WarningConfigFormController.kt` and its layout, the Gentle Prompts screen (`MindfulMessagesFragment.kt`, view model, layout), `MindfulMessageConfig.kt`, `WarningScreenConfig.kt`, `RestrictionComparator.kt`, and one line in `AppBlockerService.kt`. The edits stay clear of the other patches' lines, so all patches apply in name order.
+- **Known gaps:**
+  - Stated intents live in memory. If the blocker service restarts (for example from the memory fix), the gentle prompt stops showing them until the next unlock. The unlock itself is not affected.
+  - The intent is only asked for with the **Wait** unlock and the stock intent challenge, not with QR, NFC, typing, math or external unlocks.
+  - Keyword groups match on the address the browser reports. A browser Curbox can't read gets no website prompts.
+- **Checked:** unit tests and an fdroid build with all eight patches. Not yet checked on a phone.
+
 ### What the memory fix changes
 
 - **The bug (in Curbox 7 itself, not the other patches).** Android restarts every accessibility service each time a UiAutomation client connects (`uiautomator dump`, test and automation tools). Android's own binder wrapper keeps the ended service in memory, with all of its blockers and trackers. A few hundred restarts ran the blocker process out of memory, and Curbox's crash screen covered the screen.
@@ -185,6 +206,7 @@ scripts/refresh-patch.sh ../curbox-android 7 service-leak         # memory fix
 scripts/refresh-patch.sh ../curbox-android 7 quick-browser        # quick browser windows
 scripts/refresh-patch.sh ../curbox-android 7 linked-blocks        # linked blocks
 scripts/refresh-patch.sh ../curbox-android 7 privacy-logs         # privacy
+scripts/refresh-patch.sh ../curbox-android 7 unlock-intent        # unlock intent and gentle prompt groups
 ```
 
 `7` is the new Curbox release. Run it once for each patch that failed.
@@ -203,6 +225,7 @@ If it stops on a conflict:
    - quick browser windows: keep the `quickBrowser.onWindowEvent` / `onForegroundPackage` calls and the `quickBrowserDecision` checks in `AppBlocker.doAppBlockerCheck`, and the `quickBrowser` field on `AppGroup` and `AppGroupEntry`
    - linked blocks: keep the `LinkedBlocksResolver.resolve(...)` calls where `AppBlocker` and `KeywordBlocker` load their groups, the `linkedGroups` lines in `RestrictionComparator.isSameOrStricter` and `appGroups`, and the `scheduleLink` and `allAppsExcept` fields on `AppGroup` and `KeywordGroup`
    - unlock waits: keep the patch's added lines; it mostly adds code next to Curbox's own (new settings fields, `UNLOCK_GAP` and `EMERGENCY_UNLOCK` branches, the gap checks in `AppBlocker` and `WarningActivity`)
+   - unlock intent: keep the `UnlockIntentRules.isRequired(...)` checks in `WarningActivity` and `RestrictionComparator.warningConfig`, the `addStatedIntent(...)` call in `MindfulMessage`'s receiver, the `mindfulMessage.onWebsiteObserved(observation)` line in `AppBlockerService`, and the new fields on `AppBlockerWarningScreenConfig` and `MindfulMessageConfig`
 3. Run `git add <file>`, then `git rebase --continue`.
 4. Run the script again with the same arguments.
 
@@ -291,12 +314,12 @@ Android can't install an app over a copy signed with a different key, so this ha
 
 A Curbox backup is a plain settings file (`curbox-settings-backup`, format version 1). It holds no app signature or package check, so a backup made in one app restores in the other, as long as both are the same Curbox version. Restoring is only offered during onboarding.
 
-The grayscale and Firefox patches add no settings. The quick browser windows patch adds one field per app group (`quickBrowser`); official Curbox skips it, and a backup without it restores with quick windows on for all apps. The unlock waits patch adds settings too: each group's waits (on or off, first wait, step, longest wait) and "restart the wait if the screen turns off", the day end times, and the emergency password with its daily count. These are saved in the backup and restore into a patched build. Official Curbox doesn't know them, so it skips them without a warning. The linked blocks patch adds `scheduleLink` and `allAppsExcept` per group. Official Curbox skips them too: a linked block keeps the stored copy of its hours as a fixed schedule, and an "all apps except" group blocks only its own app list again.
+The grayscale and Firefox patches add no settings. The unlock intent patch adds `askIntentOnWait` per warning screen and the gentle prompt's target groups; official Curbox skips them, so the wait unlock no longer asks for an intent and the prompt shows only on its picked apps. The quick browser windows patch adds one field per app group (`quickBrowser`); official Curbox skips it, and a backup without it restores with quick windows on for all apps. The unlock waits patch adds settings too: each group's waits (on or off, first wait, step, longest wait) and "restart the wait if the screen turns off", the day end times, and the emergency password with its daily count. These are saved in the backup and restore into a patched build. Official Curbox doesn't know them, so it skips them without a warning. The linked blocks patch adds `scheduleLink` and `allAppsExcept` per group. Official Curbox skips them too: a linked block keeps the stored copy of its hours as a fixed schedule, and an "all apps except" group blocks only its own app list again.
 
 | Backup made in → restored into | Works? |
 | --- | --- |
 | Official Curbox → patched build (same version) | ✅ |
-| Patched build → official Curbox (same version) | ✅ but the unlock waits, day ends and emergency password are dropped, linked blocks keep fixed hours, and "all apps except" groups block only their own app list |
+| Patched build → official Curbox (same version) | ✅ but the unlock waits, day ends and emergency password are dropped, linked blocks keep fixed hours, "all apps except" groups block only their own app list, and "also ask for my intent" and gentle prompt target groups are dropped |
 | Patched build → patched build, or official → official | ✅ |
 | Older Curbox → newer Curbox, while both use backup format 1 | ✅ |
 | Backup from before the unlock waits patch → patched build | ✅ waits start off, day ends at 0:00, no emergency password |
@@ -313,6 +336,8 @@ What a backup does **not** carry, in either app:
 | Unlock waits and emergency password settings | ✅ (patched builds only) |
 | Quick browser windows settings per group | ✅ (patched builds only) |
 | Linked hours and "all apps except" settings per group | ✅ (patched builds only) |
+| "Also ask for my intent" and gentle prompt target groups | ✅ (patched builds only) |
+| Intents stated for unlocks that are still running (start fresh) | ❌ |
 | The grayscale patch's "Curbox owns the filter" flag (starts fresh, which is the safe default) | ❌ |
 | How many unlocks you had today and the running wait (start fresh) | ❌ |
 
@@ -333,6 +358,7 @@ patches/privacy-logs.patch         the privacy patch, from curbox-android branch
 patches/quick-browser.patch        the quick browser windows patch, from curbox-android branch patch/quick-browser
 patches/service-leak.patch         the memory fix, from curbox-android branch patch/service-leak
 patches/unlock-gap.patch           the unlock waits patch, from curbox-android branch patch/unlock-gap
+patches/unlock-intent.patch        the unlock intent patch, from curbox-android branch patch/unlock-intent
 scripts/refresh-patch.sh           moves one patch onto a new Curbox release and re-exports it
 ```
 
