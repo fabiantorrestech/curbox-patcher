@@ -1,40 +1,161 @@
-From 1eaf0b555f1244b61c5cbe548fb55e531a24339c Mon Sep 17 00:00:00 2001
+From 3844ed75f4ebabdc1a6ecd74295f0306929f0ce7 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Tue, 8 Dec 2026 00:50:36 +0000
-Subject: [PATCH] feat(gentle prompts): ask for an intent on any unlock, show
- it on the prompt, target groups
+Subject: [PATCH] feat(gentle prompts): intent on any unlock, group targets,
+ block info
 
 Every unlock type except "never" can also ask what the unlock is for (40
 characters by default). The stated intent shows on the gentle prompt next to
 its own message while the unlock lasts: on every app of the unlocked app group,
 or in any browser on a website of the unlocked keyword group. Gentle prompts
-can also target whole app groups and keyword groups, at any time or only
-during each group's block hours.
+can also target whole app groups (their apps, or all apps NOT in them) and
+keyword groups, at any time or only during each group's block hours. Group
+targets use the apps a group really blocks, so "all apps except" groups work.
+
+"{intent}" is replaced by the intent text itself, lines holding it are left
+out when there is no intent, the position preview shows the whole message,
+and the prompt re-centers once its real text is in.
+
+New placeholders {block}, {time_left_today}, {usage_resets_in} and
+{waits_reset_in} work in warning messages and gentle prompts, and the
+warning screen shows them as an info line (Show block info, on by default).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AeXNKnFXKcDkCie7732Lzs
 ---
- .../curbox/anti_stimulants/MindfulMessage.kt  | 198 ++++++++++++++--
- .../curbox/anti_stimulants/StatedIntent.kt    | 147 ++++++++++++
- .../data/models/MindfulMessageConfig.kt       |   6 +
- .../curbox/data/models/WarningScreenConfig.kt |   4 +-
+ .../iecal/curbox/anti_stimulants/BlockInfo.kt |  62 ++++
+ .../curbox/anti_stimulants/BlockInfoExtras.kt |  25 ++
+ .../curbox/anti_stimulants/MindfulMessage.kt  | 317 +++++++++++++++--
+ .../curbox/anti_stimulants/StatedIntent.kt    | 199 +++++++++++
+ .../neth/iecal/curbox/blockers/AppBlocker.kt  |  29 ++
+ .../iecal/curbox/blockers/KeywordBlocker.kt   |  15 +
+ .../data/models/MindfulMessageConfig.kt       |   8 +
+ .../curbox/data/models/WarningScreenConfig.kt |   6 +-
  .../curbox/services/AppBlockerService.kt      |   1 +
- .../curbox/ui/activity/WarningActivity.kt     |  96 ++++++--
- .../MindfulMessagesFragment.kt                |  78 ++++++
- .../MindfulMessagesViewModel.kt               |  27 +++
- .../shared/WarningConfigFormController.kt     |  29 ++-
- .../curbox/utils/RestrictionComparator.kt     |  15 +-
- .../res/layout/fragment_mindful_messages.xml  |  62 +++++
- .../res/layout/fragment_warning_config.xml    |  33 ++-
- .../main/res/values/unlock_intent_strings.xml |  17 ++
- .../anti_stimulants/StatedIntentTest.kt       | 223 ++++++++++++++++++
- 14 files changed, 881 insertions(+), 55 deletions(-)
+ .../curbox/ui/activity/WarningActivity.kt     | 107 ++++--
+ .../MindfulMessagesFragment.kt                | 129 ++++++-
+ .../MindfulMessagesViewModel.kt               |  31 ++
+ .../shared/WarningConfigFormController.kt     |  31 +-
+ .../overlay/MindfulMessageOverlayManager.kt   |  59 +++-
+ .../neth/iecal/curbox/utils/BlockUsage.kt     | 105 ++++++
+ .../curbox/utils/RestrictionComparator.kt     |  46 ++-
+ .../res/layout/dialog_warning_overlay.xml     |  10 +
+ .../res/layout/fragment_mindful_messages.xml  |  62 ++++
+ .../res/layout/fragment_warning_config.xml    |  50 ++-
+ .../main/res/values/unlock_intent_strings.xml |  22 ++
+ .../anti_stimulants/StatedIntentTest.kt       | 323 ++++++++++++++++++
+ 21 files changed, 1567 insertions(+), 70 deletions(-)
+ create mode 100644 app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfo.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfoExtras.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/anti_stimulants/StatedIntent.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/utils/BlockUsage.kt
  create mode 100644 app/src/main/res/values/unlock_intent_strings.xml
  create mode 100644 app/src/test/java/neth/iecal/curbox/anti_stimulants/StatedIntentTest.kt
 
+diff --git a/app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfo.kt b/app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfo.kt
+new file mode 100644
+index 00000000..459ea845
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfo.kt
+@@ -0,0 +1,62 @@
++package neth.iecal.curbox.anti_stimulants
++
++/**
++ * What a warning screen or gentle prompt can say about the block it belongs to.
++ * Times are epoch millis; 0 means unknown or not applicable.
++ */
++data class BlockInfo(
++    val blockName: String = "",
++    /** Usage time left in the block's current window, or null without a usage limit. */
++    val usageLeftMs: Long? = null,
++    /** When the usage limit refills: the end of the block's current schedule window. */
++    val usageResetsAt: Long = 0L,
++    /** When the cooldown and growing wait start over: the next day end. */
++    val waitsResetAt: Long = 0L
++)
++
++/** Fills the block placeholders and builds the default info line. No Android code. */
++object BlockInfoFormatter {
++    const val BLOCK = "{block}"
++    const val TIME_LEFT_TODAY = "{time_left_today}"
++    const val USAGE_RESETS_IN = "{usage_resets_in}"
++    const val WAITS_RESET_IN = "{waits_reset_in}"
++    val PLACEHOLDERS = listOf(BLOCK, TIME_LEFT_TODAY, USAGE_RESETS_IN, WAITS_RESET_IN)
++
++    private const val NONE = "-"
++
++    fun usesPlaceholders(template: String): Boolean = PLACEHOLDERS.any(template::contains)
++
++    fun fill(template: String, info: BlockInfo, nowMs: Long): String {
++        if (!usesPlaceholders(template)) return template
++        return template
++            .replace(BLOCK, info.blockName.ifBlank { NONE })
++            .replace(TIME_LEFT_TODAY, info.usageLeftMs?.let { formatSpan(it) } ?: NONE)
++            .replace(USAGE_RESETS_IN, untilText(info.usageResetsAt, nowMs))
++            .replace(WAITS_RESET_IN, untilText(info.waitsResetAt, nowMs))
++    }
++
++    /** "Work · 12m left today · usage resets in 3h 10m · waits reset in 5h 40m", skipping unknowns. */
++    fun infoLine(info: BlockInfo, nowMs: Long): String = buildList {
++        if (info.blockName.isNotBlank()) add(info.blockName)
++        info.usageLeftMs?.let { add("${formatSpan(it)} left today") }
++        if (info.usageResetsAt > nowMs) add("usage resets in ${formatSpan(info.usageResetsAt - nowMs)}")
++        if (info.waitsResetAt > nowMs) add("waits reset in ${formatSpan(info.waitsResetAt - nowMs)}")
++    }.joinToString(" · ")
++
++    private fun untilText(atMs: Long, nowMs: Long): String =
++        if (atMs > nowMs && atMs != Long.MAX_VALUE) formatSpan(atMs - nowMs) else NONE
++
++    /** 2d 3h, 3h 10m, 12m, or 45s. */
++    fun formatSpan(durationMs: Long): String {
++        val totalSeconds = durationMs.coerceAtLeast(0L) / 1000L
++        val days = totalSeconds / 86_400
++        val hours = (totalSeconds % 86_400) / 3600
++        val minutes = (totalSeconds % 3600) / 60
++        return when {
++            days > 0 -> "${days}d ${hours}h"
++            hours > 0 -> "${hours}h ${minutes}m"
++            minutes > 0 -> "${minutes}m"
++            else -> "${totalSeconds}s"
++        }
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfoExtras.kt b/app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfoExtras.kt
+new file mode 100644
+index 00000000..9006f4a0
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfoExtras.kt
+@@ -0,0 +1,25 @@
++package neth.iecal.curbox.anti_stimulants
++
++import android.content.Intent
++
++/** Carries a [BlockInfo] from a blocker to the warning screen. */
++object BlockInfoExtras {
++    private const val NAME = "block_info_name"
++    private const val USAGE_LEFT_MS = "block_info_usage_left_ms"
++    private const val USAGE_RESETS_AT = "block_info_usage_resets_at"
++    private const val WAITS_RESET_AT = "block_info_waits_reset_at"
++
++    fun put(intent: Intent, info: BlockInfo) {
++        intent.putExtra(NAME, info.blockName)
++        intent.putExtra(USAGE_LEFT_MS, info.usageLeftMs ?: -1L)
++        intent.putExtra(USAGE_RESETS_AT, info.usageResetsAt)
++        intent.putExtra(WAITS_RESET_AT, info.waitsResetAt)
++    }
++
++    fun read(intent: Intent): BlockInfo = BlockInfo(
++        blockName = intent.getStringExtra(NAME).orEmpty(),
++        usageLeftMs = intent.getLongExtra(USAGE_LEFT_MS, -1L).takeIf { it >= 0L },
++        usageResetsAt = intent.getLongExtra(USAGE_RESETS_AT, 0L),
++        waitsResetAt = intent.getLongExtra(WAITS_RESET_AT, 0L)
++    )
++}
 diff --git a/app/src/main/java/neth/iecal/curbox/anti_stimulants/MindfulMessage.kt b/app/src/main/java/neth/iecal/curbox/anti_stimulants/MindfulMessage.kt
-index 121c0062..8e607d9c 100644
+index 05501e78..87ab9778 100644
 --- a/app/src/main/java/neth/iecal/curbox/anti_stimulants/MindfulMessage.kt
 +++ b/app/src/main/java/neth/iecal/curbox/anti_stimulants/MindfulMessage.kt
-@@ -21,11 +21,20 @@ import kotlinx.coroutines.SupervisorJob
+@@ -21,11 +21,29 @@ import kotlinx.coroutines.SupervisorJob
  import kotlinx.coroutines.cancel
  import kotlinx.coroutines.flow.collectLatest
  import kotlinx.coroutines.launch
@@ -46,6 +167,15 @@ index 121c0062..8e607d9c 100644
 +import neth.iecal.curbox.data.models.upgradeLegacyAppGroupConfigs
 +import neth.iecal.curbox.data.models.upgradeLegacyKeywordGroupConfigs
  import neth.iecal.curbox.data.models.MindfulMessageConfig
++import neth.iecal.curbox.data.models.KeywordGroup
++import neth.iecal.curbox.data.models.UnlockGapConfig
++import neth.iecal.curbox.data.models.UnlockGapSchedule
++import neth.iecal.curbox.data.models.UnlockWaitSettings
++import neth.iecal.curbox.utils.BlockUsage
++import neth.iecal.curbox.utils.LaunchableApps
++import neth.iecal.curbox.utils.LinkedBlocksResolver
++import neth.iecal.curbox.utils.withResolvedLinks
++import kotlinx.coroutines.withContext
  import neth.iecal.curbox.services.BaseBlockingService
 +import neth.iecal.curbox.trackers.WebsiteObservation
  import neth.iecal.curbox.ui.overlay.MindfulMessageOverlayManager
@@ -55,7 +185,7 @@ index 121c0062..8e607d9c 100644
  import neth.iecal.curbox.utils.getCurrentKeyboardPackageName
  import neth.iecal.curbox.utils.isActivePackage
  
-@@ -36,6 +45,17 @@ class MindfulMessage {
+@@ -36,6 +54,17 @@ class MindfulMessage {
           * must be provided packagename, duration to display and intent text
           */
          const val ADD_NEW_INTENT = "neth.iecal.curbox.ACTION_NEW_INTENT"
@@ -73,7 +203,34 @@ index 121c0062..8e607d9c 100644
          private const val TARGET_EVENTS_MASK = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
      }
      private lateinit var service: BaseBlockingService
-@@ -52,7 +72,22 @@ class MindfulMessage {
+@@ -49,10 +78,50 @@ class MindfulMessage {
+     private var screenReceiverRegistered = false
+     private var config = MindfulMessageConfig()
+     private var appGroups = emptyList<AppGroup>()
++    /** The apps each app group really blocks (resolved "all apps except" groups included). */
++    private var groupPackages = emptyMap<String, Set<String>>()
++    /** Apps an "all apps NOT in this group" target can cover. Empty when no target needs it. */
++    private var launchableApps = emptySet<String>()
++    private var keywordGroups = emptyList<KeywordGroup>()
++    private var unlockGapConfig = UnlockGapConfig()
++    private var lastSettings: CurboxSettings? = null
++    /** A new app can be an "all apps NOT in" or "all apps except" target. */
++    private val packageReceiver = object : BroadcastReceiver() {
++        override fun onReceive(context: Context?, intent: Intent?) {
++            if (destroyed) return
++            val settings = lastSettings ?: return
++            scope.launch {
++                try {
++                    applySettings(settings)
++                } catch (e: CancellationException) {
++                    throw e
++                } catch (e: Exception) {
++                    CrashLogger(service).logNonFatalError(e)
++                }
++            }
++        }
++    }
++    private var packageReceiverRegistered = false
      private var currentPkg: String? = null
      private var ignoredpackages = listOf<String>()
  
@@ -84,6 +241,7 @@ index 121c0062..8e607d9c 100644
 +    private var foregroundPkg: String? = null
 +    /** The message the overlay was started with, so a new intent or target restarts it. */
 +    private var shownTemplate: String? = null
++    private var shownInfoGroups: Pair<String?, String?>? = null
 +    private var keywordPatterns = emptyMap<String, Pair<List<Regex>, List<String>>>()
 +    private var lastWebsite: WebsiteObservation? = null
 +    /** Keyword groups whose keywords match the website in front ([websitePkg]). */
@@ -96,28 +254,87 @@ index 121c0062..8e607d9c 100644
      private val foregroundRecheck = Runnable {
          try {
              if (destroyed || !canDisplay()) return@Runnable
-@@ -100,6 +135,7 @@ class MindfulMessage {
+@@ -100,6 +169,7 @@ class MindfulMessage {
                  val pkg = intent.getStringExtra("package_name") ?: return
                  val text = intent.getStringExtra("intent_text") ?: return
                  val duration = intent.getLongExtra("duration_ms", 0)
 +                addStatedIntent(intent, pkg, text, duration)
                  activeIntents[pkg] = Pair(text, System.currentTimeMillis() + duration)
-                 Log.d("active intent", activeIntents.toString())
+                 Log.d("active intent", "Updated active intent (${activeIntents.size} total)")
              }
-@@ -143,6 +179,12 @@ class MindfulMessage {
-                 service.dataStoreManager.settings.collectLatest { settings ->
-                     config = settings.mindfulMessageConfig
-                     appGroups = settings.blockedAppGroups
-+                    keywordPatterns = settings.keywordBlockerConfig.keywordGroups.associate {
-+                        it.id to KeywordMatcher.compileKeywords(it.selectedKeywords)
-+                    }
-+                    websiteKeywordGroupIds = matchWebsite(lastWebsite)
-+                    groupSchedules = blockHourSchedules(settings)
-+                    refreshCurrent()
+@@ -125,6 +195,17 @@ class MindfulMessage {
+             CrashLogger(service).logNonFatalError(e)
+         }
+ 
++        try {
++            service.registerReceiver(packageReceiver, IntentFilter().apply {
++                addAction(Intent.ACTION_PACKAGE_ADDED)
++                addAction(Intent.ACTION_PACKAGE_REMOVED)
++                addDataScheme("package")
++            })
++            packageReceiverRegistered = true
++        } catch (e: Exception) {
++            CrashLogger(service).logNonFatalError(e)
++        }
++
+         val filter = IntentFilter().apply {
+             addAction(ADD_NEW_INTENT)
+         }
+@@ -140,9 +221,8 @@ class MindfulMessage {
+             "com.google.android.apps.wellbeing")
+         scope.launch {
+             try {
+-                service.dataStoreManager.settings.collectLatest { settings ->
+-                    config = settings.mindfulMessageConfig
+-                    appGroups = settings.blockedAppGroups
++                service.dataStoreManager.settings.collectLatest { rawSettings ->
++                    applySettings(rawSettings)
                  }
              } catch (e: CancellationException) {
                  throw e
-@@ -158,12 +200,103 @@ class MindfulMessage {
+@@ -152,18 +232,145 @@ class MindfulMessage {
+         }
+     }
+ 
++    /** Takes new settings; also rerun when apps are installed or removed (targets change). */
++    private suspend fun applySettings(rawSettings: CurboxSettings) {
++        lastSettings = rawSettings
++        // Linked blocks follow their sources' hours, like the blockers see them
++        val settings = rawSettings.withResolvedLinks()
++        val resolvedGroups = settings.blockedAppGroups.upgradeLegacyAppGroupConfigs()
++        val newConfig = settings.mindfulMessageConfig
++        val (packages, launchable) = withContext(Dispatchers.IO) {
++            val blockable by lazy {
++                runCatching { LaunchableApps.blockable(service) }.getOrDefault(emptySet())
++            }
++            val packages = resolvedGroups.associate { group ->
++                group.id to if (group.allAppsExcept.enabled) {
++                    blockable - LinkedBlocksResolver.allowedPackages(group, resolvedGroups)
++                } else {
++                    group.selectedPackages.map { it.trim() }.toSet()
++                }
++            }
++            val launchable = if (newConfig.invertedAppGroupIds.isNotEmpty()) blockable else emptySet()
++            packages to launchable
++        }
++        if (destroyed) return
++        config = newConfig
++        appGroups = resolvedGroups
++        groupPackages = packages
++        launchableApps = launchable
++        keywordGroups = settings.keywordBlockerConfig.upgradeLegacyKeywordGroupConfigs().keywordGroups
++        unlockGapConfig = settings.unlockGapConfig
++        keywordPatterns = settings.keywordBlockerConfig.keywordGroups.associate {
++            it.id to KeywordMatcher.compileKeywords(it.selectedKeywords)
++        }
++        websiteKeywordGroupIds = matchWebsite(lastWebsite)
++        groupSchedules = blockHourSchedules(settings)
++        refreshCurrent()
++    }
++
+     fun onEvent(event: AccessibilityEvent?) {
+         if (destroyed || !canDisplay()) return
+         if (event == null || (event.eventType and TARGET_EVENTS_MASK) == 0) return
  
          val pkg = event.packageName?.toString() ?: return
  
@@ -222,7 +439,7 @@ index 121c0062..8e607d9c 100644
      private fun canDisplay(): Boolean {
          if (screenOn && powerManager.isInteractive && !keyguardManager.isKeyguardLocked) return true
          endSession()
-@@ -172,41 +305,62 @@ class MindfulMessage {
+@@ -172,41 +379,97 @@ class MindfulMessage {
  
      private fun endSession() {
          currentPkg = null
@@ -233,8 +450,6 @@ index 121c0062..8e607d9c 100644
  
 -    private fun updateForegroundPackage(pkg: String) {
 -        if (destroyed || !canDisplay() || pkg in ignoredpackages || currentPkg == pkg) return
--
--        activeIntents.entries.removeIf { System.currentTimeMillis() > it.value.second }
 +    private fun updateForegroundPackage(pkg: String, force: Boolean = false) {
 +        if (destroyed || !canDisplay() || pkg in ignoredpackages) return
 +        if (!force && foregroundPkg == pkg) return
@@ -249,25 +464,53 @@ index 121c0062..8e607d9c 100644
 +        }
 +        foregroundPkg = pkg
  
--        val activeIntent = activeIntents[pkg]
--        val shouldShowOverlay = activeIntent != null || (config.isActive && config.selectedApps.contains(pkg))
+-        activeIntents.entries.removeIf { System.currentTimeMillis() > it.value.second }
 +        val now = System.currentTimeMillis()
 +        activeIntents.entries.removeIf { now > it.value.second }
-+        statedIntents.removeAll { it.expiresAtMs <= now || GentlePromptRules.isLeftBy(it, pkg, appGroups) }
++        statedIntents.removeAll {
++            it.expiresAtMs <= now || GentlePromptRules.isLeftBy(it, pkg, appGroups, groupPackages)
++        }
 +        scheduleRecheck(now)
+ 
+-        val activeIntent = activeIntents[pkg]
+-        val shouldShowOverlay = activeIntent != null || (config.isActive && config.selectedApps.contains(pkg))
++        val websiteGroups = if (websitePkg == pkg) websiteKeywordGroupIds else emptySet()
++        val stated = GentlePromptRules.activeIntent(
++            statedIntents, pkg, now, appGroups, websiteGroups, groupPackages
++        )
++        val match = GentlePromptRules.match(
++            pkg, config, appGroups, websiteGroups, groupsInBlockHours(now), groupPackages, launchableApps
++        )
++        val template = GentlePromptRules.template(config.messages, match != null, stated?.text)
  
 -        if (shouldShowOverlay) {
 -            val displayConfig = if (activeIntent != null) {
 -                config.copy(messages = "Your Intent:\n${activeIntent.first}\n\nTime used today: {app_usage_today}")
 -            } else {
 -                config
--            }
-+        val websiteGroups = if (websitePkg == pkg) websiteKeywordGroupIds else emptySet()
-+        val stated = GentlePromptRules.activeIntent(statedIntents, pkg, now, appGroups, websiteGroups)
-+        val isTarget = GentlePromptRules.isTarget(
-+            pkg, config, appGroups, websiteGroups, groupsInBlockHours(now)
-+        )
-+        val template = GentlePromptRules.template(config.messages, isTarget, stated?.text)
++        if (template == null) {
++            hideOverlay()
++            return
++        }
++        // The block the screen belongs to: the unlock just stated for, else the matched group.
++        // An "all apps NOT in" match is about a group the app is not in, so it has no block.
++        val matchedAppGroup = match?.appGroupId?.takeIf { it !in config.invertedAppGroupIds }
++        val infoGroups = when {
++            stated != null -> stated.appGroupId to stated.keywordGroupId
++            else -> matchedAppGroup to match?.keywordGroupId
++        }
++        if (pkg != currentPkg || template != shownTemplate || infoGroups != shownInfoGroups) {
++            overlayManager.removeOverlay()
++            currentPkg = pkg
++            shownTemplate = template
++            shownInfoGroups = infoGroups
++        }
++        if (Settings.canDrawOverlays(service) && !overlayManager.isOverlayVisible) {
++            overlayManager.startDisplaying(pkg, config.copy(messages = template), appGroups) {
++                blockInfoFor(infoGroups.first, infoGroups.second)
+             }
++        }
++    }
  
 -            if (pkg != currentPkg) {
 -                overlayManager.removeOverlay()
@@ -275,29 +518,36 @@ index 121c0062..8e607d9c 100644
 -            }
 -            if (Settings.canDrawOverlays(service) && !overlayManager.isOverlayVisible) {
 -                overlayManager.startDisplaying(pkg, displayConfig, appGroups)
--            }
++    /** The block this screen's prompt belongs to, for {block} and the other block placeholders. */
++    private suspend fun blockInfoFor(appGroupId: String?, keywordGroupId: String?): BlockInfo? {
++        val now = System.currentTimeMillis()
++        appGroupId?.let { id ->
++            val group = appGroups.firstOrNull { it.id == id } ?: return null
++            val waitsResetAt = if (UnlockWaitSettings.of(group.warningScreenConfig).enabled) {
++                UnlockGapSchedule.nextDayEndAfter(now, unlockGapConfig).takeIf { it != Long.MAX_VALUE } ?: 0L
++            } else {
++                0L
+             }
 -        } else if (overlayManager.isOverlayVisible) {
 -            currentPkg = null
-+        if (template == null) {
-+            hideOverlay()
-+            return
+-            overlayManager.removeOverlay()
++            return BlockUsage.appGroupInfo(
++                service, group, appGroups, waitsResetAt, now, groupPackages[id]
++            )
 +        }
-+        if (pkg != currentPkg || template != shownTemplate) {
-             overlayManager.removeOverlay()
-+            currentPkg = pkg
-+            shownTemplate = template
-+        }
-+        if (Settings.canDrawOverlays(service) && !overlayManager.isOverlayVisible) {
-+            overlayManager.startDisplaying(pkg, config.copy(messages = template), appGroups)
++        keywordGroupId?.let { id ->
++            val group = keywordGroups.firstOrNull { it.id == id } ?: return null
++            return BlockUsage.keywordGroupInfo(service, group, now)
          }
-     }
- 
++        return null
++    }
++
 +    private fun hideOverlay() {
 +        currentPkg = null
 +        shownTemplate = null
 +        if (overlayManager.isOverlayVisible) overlayManager.removeOverlay()
-+    }
-+
+     }
+ 
      fun onDestroy() {
          if (destroyed) return
          destroyed = true
@@ -306,12 +556,27 @@ index 121c0062..8e607d9c 100644
          scope.cancel()
          if (screenReceiverRegistered) {
              try {
+@@ -216,6 +479,14 @@ class MindfulMessage {
+             }
+             screenReceiverRegistered = false
+         }
++        if (packageReceiverRegistered) {
++            try {
++                service.unregisterReceiver(packageReceiver)
++            } catch (e: Exception) {
++                CrashLogger(service).logNonFatalError(e)
++            }
++            packageReceiverRegistered = false
++        }
+         try {
+             service.unregisterReceiver(intentReceiver)
+         } catch(e: Exception) {}
 diff --git a/app/src/main/java/neth/iecal/curbox/anti_stimulants/StatedIntent.kt b/app/src/main/java/neth/iecal/curbox/anti_stimulants/StatedIntent.kt
 new file mode 100644
-index 00000000..78fa4cff
+index 00000000..a3d6694f
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/anti_stimulants/StatedIntent.kt
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,199 @@
 +package neth.iecal.curbox.anti_stimulants
 +
 +import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
@@ -377,7 +642,19 @@ index 00000000..78fa4cff
 +    val endsOnLeave: Boolean
 +)
 +
-+/** Which screens get a gentle prompt, and what it says. No Android code, so it is unit tested. */
++/** Why a screen gets the gentle prompt: a picked app (no group), a picked app group or keyword group. */
++data class PromptMatch(
++    val appGroupId: String? = null,
++    val keywordGroupId: String? = null
++)
++
++/**
++ * Which screens get a gentle prompt, and what it says. No Android code, so it is unit tested.
++ *
++ * App group members come from [groupPackages] (the apps each group really blocks, including
++ * "all apps except" groups) and fall back to a group's own list. [launchable] is every app an
++ * "all apps NOT in this group" target can cover.
++ */
 +object GentlePromptRules {
 +    const val INTENT_VARIABLE = "{intent}"
 +    const val INTENT_PREFIX = "Your intent: "
@@ -395,29 +672,56 @@ index 00000000..78fa4cff
 +        config: MindfulMessageConfig,
 +        appGroups: List<AppGroup>,
 +        websiteKeywordGroupIds: Set<String>,
-+        groupsInBlockHours: Set<String> = emptySet()
-+    ): Boolean {
-+        if (!config.isActive) return false
-+        if (pkg in config.selectedApps) return true
++        groupsInBlockHours: Set<String> = emptySet(),
++        groupPackages: Map<String, Set<String>> = emptyMap(),
++        launchable: Set<String> = emptySet()
++    ): Boolean = match(
++        pkg, config, appGroups, websiteKeywordGroupIds, groupsInBlockHours, groupPackages, launchable
++    ) != null
++
++    /** Like [isTarget], and says which picked group matched. */
++    fun match(
++        pkg: String,
++        config: MindfulMessageConfig,
++        appGroups: List<AppGroup>,
++        websiteKeywordGroupIds: Set<String>,
++        groupsInBlockHours: Set<String> = emptySet(),
++        groupPackages: Map<String, Set<String>> = emptyMap(),
++        launchable: Set<String> = emptySet()
++    ): PromptMatch? {
++        if (!config.isActive) return null
 +        fun counts(groupId: String) =
 +            !config.groupsOnlyDuringBlockHours || groupId in groupsInBlockHours
-+        if (config.selectedKeywordGroupIds.any { it in websiteKeywordGroupIds && counts(it) }) {
-+            return true
++        config.selectedKeywordGroupIds.firstOrNull { it in websiteKeywordGroupIds && counts(it) }
++            ?.let { return PromptMatch(keywordGroupId = it) }
++        for (groupId in config.selectedAppGroupIds) {
++            if (!counts(groupId)) continue
++            val group = appGroups.firstOrNull { it.id == groupId } ?: continue
++            val members = packagesOf(group, groupPackages)
++            val hit = if (groupId in config.invertedAppGroupIds) {
++                pkg !in members && pkg in launchable
++            } else {
++                pkg in members
++            }
++            if (hit) return PromptMatch(appGroupId = groupId)
 +        }
-+        val pickedGroups = config.selectedAppGroupIds.filter(::counts).toSet()
-+        return appGroups.any { it.id in pickedGroups && pkg in it.selectedPackages }
++        return if (pkg in config.selectedApps) PromptMatch() else null
 +    }
++
++    private fun packagesOf(group: AppGroup, groupPackages: Map<String, Set<String>>): Set<String> =
++        groupPackages[group.id] ?: group.selectedPackages.map { it.trim() }.toSet()
 +
 +    fun covers(
 +        intent: StatedIntent,
 +        pkg: String,
 +        appGroups: List<AppGroup>,
-+        websiteKeywordGroupIds: Set<String>
++        websiteKeywordGroupIds: Set<String>,
++        groupPackages: Map<String, Set<String>> = emptyMap()
 +    ): Boolean {
 +        intent.keywordGroupId?.let { return it in websiteKeywordGroupIds }
 +        if (pkg == intent.launchPackage) return true
 +        val groupId = intent.appGroupId ?: return false
-+        return appGroups.any { it.id == groupId && pkg in it.selectedPackages }
++        return appGroups.any { it.id == groupId && pkg in packagesOf(it, groupPackages) }
 +    }
 +
 +    /**
@@ -429,46 +733,168 @@ index 00000000..78fa4cff
 +        pkg: String,
 +        nowMs: Long,
 +        appGroups: List<AppGroup>,
-+        websiteKeywordGroupIds: Set<String>
++        websiteKeywordGroupIds: Set<String>,
++        groupPackages: Map<String, Set<String>> = emptyMap()
 +    ): StatedIntent? = intents.lastOrNull {
-+        it.expiresAtMs > nowMs && covers(it, pkg, appGroups, websiteKeywordGroupIds)
++        it.expiresAtMs > nowMs && covers(it, pkg, appGroups, websiteKeywordGroupIds, groupPackages)
 +    }
 +
 +    /** An "on each open" app intent ends when an app it does not cover comes to the front. */
-+    fun isLeftBy(intent: StatedIntent, pkg: String, appGroups: List<AppGroup>): Boolean =
++    fun isLeftBy(
++        intent: StatedIntent,
++        pkg: String,
++        appGroups: List<AppGroup>,
++        groupPackages: Map<String, Set<String>> = emptyMap()
++    ): Boolean =
 +        intent.endsOnLeave && intent.keywordGroupId == null &&
-+            !covers(intent, pkg, appGroups, emptySet())
++            !covers(intent, pkg, appGroups, emptySet(), groupPackages)
 +
 +    /**
 +     * The prompt's message template, or null for no prompt.
-+     * - A target with an intent: the intent goes where the message has {intent}, otherwise on top.
++     * - A target with an intent: the intent text goes where the message has {intent} (your own
++     *   label stays, so "Intent: {intent}" reads "Intent: reply to Sam"); without {intent} the
++     *   intent goes on top with a "Your intent:" label.
 +     * - An intent alone (the app is not a target, or prompts are off): the intent and today's use.
-+     * - A target alone: the message, with any {intent} left out.
++     * - A target alone: the message, with the lines that hold {intent} left out.
 +     */
 +    fun template(messages: String, isTarget: Boolean, intentText: String?): String? {
 +        val intentLine = intentText?.let { INTENT_PREFIX + it }
 +        return when {
-+            isTarget && intentLine != null ->
-+                if (INTENT_VARIABLE in messages) messages.replace(INTENT_VARIABLE, intentLine)
++            isTarget && intentText != null ->
++                if (INTENT_VARIABLE in messages) messages.replace(INTENT_VARIABLE, intentText)
 +                else "$intentLine\n\n$messages"
 +            intentLine != null -> "$intentLine\n\n$INTENT_ONLY_FOOTER"
 +            isTarget ->
-+                if (INTENT_VARIABLE in messages) messages.replace(INTENT_VARIABLE, "").trim()
-+                else messages
++                if (INTENT_VARIABLE in messages) {
++                    // A message made only of {intent} lines has nothing to show without an intent
++                    messages.lines().filterNot { INTENT_VARIABLE in it }.joinToString("\n").trim()
++                        .ifBlank { null }
++                } else {
++                    messages
++                }
 +            else -> null
 +        }
 +    }
 +}
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+index a3123a9e..48ad36a5 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+@@ -25,6 +25,9 @@ import neth.iecal.curbox.data.models.AppUsageConfig
+ import neth.iecal.curbox.data.models.UnlockGapConfig
+ import neth.iecal.curbox.data.models.UnlockGapSchedule
+ import neth.iecal.curbox.data.models.UnlockWaitPlan
++import neth.iecal.curbox.anti_stimulants.BlockInfo
++import neth.iecal.curbox.anti_stimulants.BlockInfoExtras
++import neth.iecal.curbox.utils.BlockUsage
+ import neth.iecal.curbox.data.models.UnlockWaitSettings
+ import neth.iecal.curbox.data.models.upgradeLegacyAppGroupConfigs
+ import neth.iecal.curbox.hardcoded.TRANSIENT_SYSTEM_PACKAGES
+@@ -83,6 +86,7 @@ class AppBlocker : BaseBlocker() {
+ 
+     private data class AppGroupEntry(
+         val groupId: String,
++        val name: String,
+         val config: AppGroupConfig,
+         val groupPackages: List<String>,
+         val warningConfig: AppBlockerWarningScreenConfig,
+@@ -321,6 +325,7 @@ class AppBlocker : BaseBlocker() {
+                         }
+                         val entry = AppGroupEntry(
+                             group.id,
++                            group.name,
+                             config,
+                             groupPackages,
+                             group.warningScreenConfig,
+@@ -434,6 +439,28 @@ class AppBlocker : BaseBlocker() {
+         )
+     }
+ 
++    /** The group's name, usage left in its current window, and when usage and waits reset. */
++    private fun blockInfoFor(groupId: String, waitSettings: UnlockWaitSettings, now: Long): BlockInfo {
++        val entry = blockedAppsList.values.asSequence().flatten().firstOrNull { it.groupId == groupId }
++        val waitsResetAt = if (waitSettings.enabled) {
++            UnlockGapSchedule.nextDayEndAfter(now, unlockGapConfig).takeIf { it != Long.MAX_VALUE } ?: 0L
++        } else {
++            0L
++        }
++        entry ?: return BlockInfo(waitsResetAt = waitsResetAt)
++        val window = entry.config.schedule.activeWindow(now)
++        // A usage group only warns once its usage is used up, so no need to count it again.
++        // Without a limit (always blocked) or "on each open", nothing refills.
++        val hasLimit = BlockUsage.limitMinutesForToday(entry.config.usage, now) > 0L
++        val usageLeft = if (window != null && hasLimit && !entry.warningConfig.isOnOpenConfig) 0L else null
++        return BlockInfo(
++            blockName = entry.name,
++            usageLeftMs = usageLeft,
++            usageResetsAt = if (usageLeft != null) window?.endMs ?: 0L else 0L,
++            waitsResetAt = waitsResetAt
++        )
++    }
++
+     private fun emergencyUnlockTimesSince(dayStart: Long): List<Long> =
+         prefs.getString("emergency_unlock_times", "").orEmpty()
+             .split(",")
+@@ -592,6 +619,7 @@ class AppBlocker : BaseBlocker() {
+                 -1
+             }
+             val emergencyUnlocksLeft = emergencyUnlocksLeft(now)
++            val blockInfo = blockInfoFor(groupId, waitSettings, now)
+ 
+             handler.postDelayed({
+                 val dialogIntent = Intent(service, WarningActivity::class.java).apply {
+@@ -611,6 +639,7 @@ class AppBlocker : BaseBlocker() {
+                         if (waitSettings.enabled) waitSettings.cooldownMn else 0
+                     )
+                     putExtra(EXTRA_EMERGENCY_UNLOCKS_LEFT, emergencyUnlocksLeft)
++                    BlockInfoExtras.put(this, blockInfo)
+                 }
+                 service.startActivity(dialogIntent)
+             }, 100)
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt
+index 3c612479..be9a9f0d 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt
+@@ -1,5 +1,8 @@
+ package neth.iecal.curbox.blockers
+ 
++import neth.iecal.curbox.anti_stimulants.BlockInfo
++import neth.iecal.curbox.anti_stimulants.BlockInfoExtras
++import neth.iecal.curbox.utils.BlockUsage
+ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
+@@ -300,6 +303,18 @@ class KeywordBlocker : BaseBlocker() {
+                 putExtra("mode", Constants.WARNING_SCREEN_MODE_KEYWORD_BLOCKER)
+                 putExtra("result_id", group.id)
+                 putExtra("warning_config", Gson().toJson(group.warningScreenConfig))
++                val now = System.currentTimeMillis()
++                val window = group.config?.schedule?.activeWindow(now)
++                // Blocked because its usage is used up; without a limit it is always blocked
++                val hasLimit = group.config?.usage?.let { BlockUsage.limitMinutesForToday(it, now) > 0L } == true
++                BlockInfoExtras.put(
++                    this,
++                    BlockInfo(
++                        blockName = group.name,
++                        usageLeftMs = if (hasLimit && window != null) 0L else null,
++                        usageResetsAt = if (hasLimit) window?.endMs ?: 0L else 0L
++                    )
++                )
+             }
+             service.startActivity(intent)
+         }, 300)
 diff --git a/app/src/main/java/neth/iecal/curbox/data/models/MindfulMessageConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/MindfulMessageConfig.kt
-index 1681f81b..69fadf70 100644
+index 1681f81b..e2dec6d1 100644
 --- a/app/src/main/java/neth/iecal/curbox/data/models/MindfulMessageConfig.kt
 +++ b/app/src/main/java/neth/iecal/curbox/data/models/MindfulMessageConfig.kt
-@@ -3,6 +3,12 @@ package neth.iecal.curbox.data.models
+@@ -3,6 +3,14 @@ package neth.iecal.curbox.data.models
  data class MindfulMessageConfig(
      val isActive: Boolean = false,
      val selectedApps: List<String> = emptyList(),
 +    /** Also show on every app of these app groups, whether the group is on or off. */
 +    val selectedAppGroupIds: List<String> = emptyList(),
++    /** Picked app groups that target every app NOT in the group instead of the group's apps. */
++    val invertedAppGroupIds: List<String> = emptyList(),
 +    /** Also show while a browser is on a website that matches one of these keyword groups. */
 +    val selectedKeywordGroupIds: List<String> = emptyList(),
 +    /** Picked groups count only while switched on and inside their schedule (block hours). */
@@ -477,10 +903,10 @@ index 1681f81b..69fadf70 100644
          "Is this really important? \n App Usage: {app_usage_today} \n Screen Time: {screentime_today} \n Session: {live_session_duration}",
      val textSize: Float = 14f,
 diff --git a/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt
-index 4dca2361..7ef3f0ae 100755
+index c226fea9..d4c298b0 100755
 --- a/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt
 +++ b/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt
-@@ -27,7 +27,9 @@ data class AppBlockerWarningScreenConfig(
+@@ -27,7 +27,11 @@ data class AppBlockerWarningScreenConfig(
      val isTypingRequirementEnabled: Boolean = false,
      val typingSentence: String = "",
      val isIntentRequirementEnabled: Boolean = false,
@@ -488,11 +914,13 @@ index 4dca2361..7ef3f0ae 100755
 +    val minIntentLength: Int = 40,
 +    /** With any unlock type except "never", also ask what the unlock is for before it goes through. */
 +    val askIntent: Boolean = false,
++    /** Show the block's name, usage left and reset times under the warning message. */
++    val showBlockInfo: Boolean = true,
      val isAdaptiveMathRequirementEnabled: Boolean = false,
      val adaptiveMathQuestionCount: Int = 3,
      val adaptiveMathStartingLevel: Int = 3,
 diff --git a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-index 3da3d7aa..ba20ca5a 100644
+index c98fce28..8ea3543a 100644
 --- a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 +++ b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 @@ -191,6 +191,7 @@ class AppBlockerService : BaseBlockingService() {
@@ -504,18 +932,21 @@ index 3da3d7aa..ba20ca5a 100644
                      if (t is CancellationException) throw t
  
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
-index c622b59a..46b02b69 100755
+index 18727b63..18a5ef96 100755
 --- a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
-@@ -55,6 +55,7 @@ import androidx.core.content.edit
+@@ -58,7 +58,10 @@ import androidx.core.content.edit
  import androidx.core.widget.doAfterTextChanged
  import com.google.android.material.color.MaterialColors
  import neth.iecal.curbox.anti_stimulants.MindfulMessage
 +import neth.iecal.curbox.anti_stimulants.UnlockIntentRules
  import neth.iecal.curbox.data.models.UrgeSurfConfig
- 
- class WarningActivity : AppCompatActivity() {
-@@ -275,29 +276,10 @@ class WarningActivity : AppCompatActivity() {
++import neth.iecal.curbox.anti_stimulants.BlockInfoExtras
++import neth.iecal.curbox.anti_stimulants.BlockInfoFormatter
+ import neth.iecal.curbox.data.models.UnlockWaitPhase
+ import neth.iecal.curbox.data.models.UnlockWaitPlan
+ import neth.iecal.curbox.data.models.UnlockWaitStatus
+@@ -296,29 +299,10 @@ class WarningActivity : AppCompatActivity() {
                                  binding.minsPicker.visibility = View.VISIBLE
                              }
  
@@ -547,7 +978,7 @@ index c622b59a..46b02b69 100755
                              } else if (warningScreenConfig.isTypingRequirementEnabled) {
                                  // Text pasted while configuring the challenge may contain CRLF
                                  // line endings, while Android keyboards insert LF. Treat them as
-@@ -359,6 +341,13 @@ class WarningActivity : AppCompatActivity() {
+@@ -380,6 +364,13 @@ class WarningActivity : AppCompatActivity() {
                                  button.setText(R.string.proceed)
                                  setPrimaryUnlockActionReady(true)
                              }
@@ -561,7 +992,23 @@ index c622b59a..46b02b69 100755
                          }
                          binding.proceedSeconds.visibility = View.GONE
                      }
-@@ -431,6 +420,12 @@ class WarningActivity : AppCompatActivity() {
+@@ -429,7 +420,14 @@ class WarningActivity : AppCompatActivity() {
+             }
+             .show()
+ 
+-        binding.warningMsg.text = warningScreenConfig.message.random()
++        val blockInfo = BlockInfoExtras.read(intent)
++        val infoNow = System.currentTimeMillis()
++        binding.warningMsg.text = BlockInfoFormatter.fill(warningScreenConfig.message.random(), blockInfo, infoNow)
++        val infoLine = BlockInfoFormatter.infoLine(blockInfo, infoNow)
++        if (warningScreenConfig.showBlockInfo && infoLine.isNotEmpty()) {
++            binding.blockInfo.visibility = View.VISIBLE
++            binding.blockInfo.text = infoLine
++        }
+ 
+         setupUrgeSurf(mode)
+ 
+@@ -486,6 +484,12 @@ class WarningActivity : AppCompatActivity() {
                  return@setOnClickListener
              }
  
@@ -574,7 +1021,7 @@ index c622b59a..46b02b69 100755
              warningScreenConfig.externalUnlockCondition?.let { condition ->
                  if (!externalApproval) {
                      checkExternalRequirement(condition)
-@@ -455,9 +450,9 @@ class WarningActivity : AppCompatActivity() {
+@@ -510,9 +514,9 @@ class WarningActivity : AppCompatActivity() {
                  limitPrefs.edit { putString("proceeds_$targetId", validHistory.joinToString(",")) }
              }
  
@@ -586,7 +1033,7 @@ index c622b59a..46b02b69 100755
                      return@setOnClickListener
                  }
                  val pkg = if (mode == Constants.WARNING_SCREEN_MODE_APP_BLOCKER) {
-@@ -466,6 +461,11 @@ class WarningActivity : AppCompatActivity() {
+@@ -521,6 +525,11 @@ class WarningActivity : AppCompatActivity() {
                      targetId
                  }
                  val time = binding.minsPicker.getValue() * 60_000L
@@ -598,7 +1045,7 @@ index c622b59a..46b02b69 100755
                  
                  CoroutineScope(Dispatchers.IO).launch {
                      val log = neth.iecal.curbox.data.db.IntentLogEntity(
-@@ -478,9 +478,17 @@ class WarningActivity : AppCompatActivity() {
+@@ -533,9 +542,17 @@ class WarningActivity : AppCompatActivity() {
                  }
  
                  val broadcastIntent = Intent(MindfulMessage.ADD_NEW_INTENT)
@@ -617,7 +1064,7 @@ index c622b59a..46b02b69 100755
                  sendBroadcast(broadcastIntent)
              }
  
-@@ -720,6 +728,46 @@ class WarningActivity : AppCompatActivity() {
+@@ -948,6 +965,46 @@ class WarningActivity : AppCompatActivity() {
          binding.mathProblem.text = challenge.currentProblem.expression
      }
  
@@ -665,10 +1112,19 @@ index c622b59a..46b02b69 100755
          isPrimaryUnlockActionReady = isReady
          binding.btnProceed.isEnabled = isReady &&
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/mindful_messages/MindfulMessagesFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/mindful_messages/MindfulMessagesFragment.kt
-index 73ecb77f..86789de5 100644
+index 73ecb77f..2bd81775 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/mindful_messages/MindfulMessagesFragment.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/mindful_messages/MindfulMessagesFragment.kt
-@@ -19,7 +19,9 @@ import androidx.lifecycle.Lifecycle
+@@ -1,5 +1,8 @@
+ package neth.iecal.curbox.ui.fragments.main.reducers.anti_stimulants.mindful_messages
+ 
++import neth.iecal.curbox.anti_stimulants.BlockInfo
++import neth.iecal.curbox.anti_stimulants.BlockInfoFormatter
++import neth.iecal.curbox.anti_stimulants.GentlePromptRules
+ import android.content.Intent
+ import android.graphics.Color
+ import android.net.Uri
+@@ -19,7 +22,9 @@ import androidx.lifecycle.Lifecycle
  import androidx.lifecycle.lifecycleScope
  import androidx.lifecycle.repeatOnLifecycle
  import kotlinx.coroutines.launch
@@ -678,7 +1134,7 @@ index 73ecb77f..86789de5 100644
  import neth.iecal.curbox.databinding.FragmentMindfulMessagesBinding
  import neth.iecal.curbox.ui.activity.SelectAppsActivity
  import neth.iecal.curbox.ui.overlay.OverlayDragHelper
-@@ -91,6 +93,29 @@ class MindfulMessagesFragment : Fragment() {
+@@ -91,6 +96,30 @@ class MindfulMessagesFragment : Fragment() {
              viewModel.updateIsActive(isChecked)
          }
  
@@ -688,11 +1144,12 @@ index 73ecb77f..86789de5 100644
 +        }
 +
 +        binding.btnSelectAppGroups.setOnClickListener {
++            val groups = viewModel.appGroups.value
 +            showGroupPicker(
 +                titleRes = R.string.gentle_prompt_pick_app_groups,
-+                groups = viewModel.appGroups.value,
++                groups = groups,
 +                selectedIds = viewModel.configState.value.selectedAppGroupIds,
-+                onPicked = viewModel::updateSelectedAppGroups
++                onPicked = { ids -> showTargetModePicker(groups, ids) }
 +            )
 +        }
 +
@@ -708,7 +1165,7 @@ index 73ecb77f..86789de5 100644
          binding.btnSelectApps.setOnClickListener {
              val intent = Intent(requireContext(), SelectAppsActivity::class.java)
              intent.putStringArrayListExtra("PRE_SELECTED_APPS", selectedApps)
-@@ -161,6 +186,10 @@ class MindfulMessagesFragment : Fragment() {
+@@ -161,6 +190,10 @@ class MindfulMessagesFragment : Fragment() {
                          selectedApps = ArrayList(config.selectedApps)
                          updateAppsButtonText()
                      }
@@ -719,7 +1176,26 @@ index 73ecb77f..86789de5 100644
  
                      if (binding.etMessages.text.toString() != config.messages) {
                          val cursor = binding.etMessages.selectionStart
-@@ -226,6 +255,55 @@ class MindfulMessagesFragment : Fragment() {
+@@ -209,7 +242,17 @@ class MindfulMessagesFragment : Fragment() {
+                 val g = (config.bgColor shr 8) and 0xFF
+                 val b = config.bgColor and 0xFF
+                 widget.findViewById<TextView>(R.id.mindful_txt).apply {
+-                    text = config.messages.lines().firstOrNull()?.ifBlank { "Mindful message" } ?: "Mindful message"
++                    // The whole message, as it shows on screen, with sample block values
++                    text = BlockInfoFormatter.fill(
++                        config.messages.trim().ifBlank { "Mindful message" },
++                        BlockInfo(
++                            blockName = "Work",
++                            usageLeftMs = 12 * 60_000L,
++                            usageResetsAt = System.currentTimeMillis() + 3 * 3_600_000L,
++                            waitsResetAt = System.currentTimeMillis() + 5 * 3_600_000L
++                        ),
++                        System.currentTimeMillis()
++                    ).replace(GentlePromptRules.INTENT_VARIABLE, "reply to Sam")
+                     textSize = config.textSize
+                     setTextColor(Color.argb(
+                         config.textOpacity * 255 / 100,
+@@ -226,6 +269,90 @@ class MindfulMessagesFragment : Fragment() {
          )
      }
  
@@ -759,6 +1235,41 @@ index 73ecb77f..86789de5 100644
 +            .show()
 +    }
 +
++    /**
++     * For each picked app group: the prompt shows on the group's apps, or on every app NOT in
++     * the group. Ticked rows are the "not in" ones.
++     */
++    private fun showTargetModePicker(groups: List<Pair<String, String>>, pickedIds: List<String>) {
++        val current = viewModel.configState.value
++        val shown = groups.filter { it.first in pickedIds }
++        if (shown.isEmpty()) {
++            viewModel.updateSelectedAppGroups(pickedIds, current.invertedAppGroupIds)
++            return
++        }
++        val inverted = BooleanArray(shown.size) { shown[it].first in current.invertedAppGroupIds }
++        MaterialAlertDialogBuilder(requireContext())
++            .setTitle(R.string.gentle_prompt_target_mode_title)
++            .setMultiChoiceItems(
++                shown.map { getString(R.string.gentle_prompt_target_mode_not_in_group, it.second) }
++                    .toTypedArray(),
++                inverted
++            ) { _, which, isChecked -> inverted[which] = isChecked }
++            .setPositiveButton(android.R.string.ok) { _, _ ->
++                val shownIds = shown.map { it.first }.toSet()
++                viewModel.updateSelectedAppGroups(
++                    pickedIds,
++                    current.invertedAppGroupIds.filter { it !in shownIds } +
++                        shown.filterIndexed { index, _ -> inverted[index] }.map { it.first }
++                )
++            }
++            // Cancel, back or a tap outside keep the picked groups with their earlier mode
++            .setNegativeButton(android.R.string.cancel) { _, _ ->
++                viewModel.updateSelectedAppGroups(pickedIds, current.invertedAppGroupIds)
++            }
++            .setOnCancelListener { viewModel.updateSelectedAppGroups(pickedIds, current.invertedAppGroupIds) }
++            .show()
++    }
++
 +    private fun updateGroupButtonsText(config: MindfulMessageConfig) {
 +        val appGroupIds = viewModel.appGroups.value.map { it.first }.toSet()
 +        val keywordGroupIds = viewModel.keywordGroups.value.map { it.first }.toSet()
@@ -776,7 +1287,7 @@ index 73ecb77f..86789de5 100644
          binding.btnSelectApps.text = getString(R.string.select_apps_count, selectedApps.size)
      }
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/mindful_messages/MindfulMessagesViewModel.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/mindful_messages/MindfulMessagesViewModel.kt
-index 943ae860..3fa3f6f7 100644
+index 943ae860..43e8cf87 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/mindful_messages/MindfulMessagesViewModel.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/mindful_messages/MindfulMessagesViewModel.kt
 @@ -18,9 +18,17 @@ class MindfulMessagesViewModel(application: Application) : AndroidViewModel(appl
@@ -797,13 +1308,17 @@ index 943ae860..3fa3f6f7 100644
                  _configState.value = settings.mindfulMessageConfig
              }
          }
-@@ -73,6 +81,25 @@ class MindfulMessagesViewModel(application: Application) : AndroidViewModel(appl
+@@ -73,6 +81,29 @@ class MindfulMessagesViewModel(application: Application) : AndroidViewModel(appl
          if (current.selectedApps != selectedApps) updateConfig(current.copy(selectedApps = selectedApps))
      }
  
-+    fun updateSelectedAppGroups(ids: List<String>) {
-+        val current = _configState.value
-+        if (current.selectedAppGroupIds != ids) updateConfig(current.copy(selectedAppGroupIds = ids))
++    fun updateSelectedAppGroups(ids: List<String>, invertedIds: List<String>) {
++        val current = configState.value
++        // Only picked groups keep a mode; a dropped group forgets it
++        val inverted = invertedIds.filter { it in ids }.distinct()
++        if (current.selectedAppGroupIds != ids || current.invertedAppGroupIds != inverted) {
++            updateConfig(current.copy(selectedAppGroupIds = ids, invertedAppGroupIds = inverted))
++        }
 +    }
 +
 +    fun updateSelectedKeywordGroups(ids: List<String>) {
@@ -824,7 +1339,7 @@ index 943ae860..3fa3f6f7 100644
          viewModelScope.launch {
              dataStoreManager.updateMindfulMessageConfig(config)
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt
-index e31563b1..04add3f7 100644
+index b7972d72..6b426a11 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt
 @@ -12,6 +12,7 @@ import com.google.android.material.slider.Slider
@@ -834,8 +1349,8 @@ index e31563b1..04add3f7 100644
 +import neth.iecal.curbox.anti_stimulants.UnlockIntentRules
  import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
  import neth.iecal.curbox.data.models.ManualFocusGroup
- import neth.iecal.curbox.databinding.FragmentWarningConfigBinding
-@@ -62,6 +63,7 @@ internal class WarningConfigFormController(
+ import neth.iecal.curbox.data.models.UnlockLap
+@@ -73,6 +74,7 @@ internal class WarningConfigFormController(
          val isOnEachOpenEnabled = supportsOnEachOpen && config.isOnOpenConfig
          binding.switchOnEachOpen.isVisible = supportsOnEachOpen
          binding.switchOnEachOpen.isChecked = isOnEachOpenEnabled
@@ -843,7 +1358,7 @@ index e31563b1..04add3f7 100644
          binding.unlockChallengeDropdown.setAdapter(
              WarningUnlockOptionAdapter(fragment.requireContext(), warningChallengeOptions)
          )
-@@ -92,7 +94,7 @@ internal class WarningConfigFormController(
+@@ -103,7 +105,7 @@ internal class WarningConfigFormController(
          }
  
          binding.typingSentenceEdit.setText(config.typingSentence)
@@ -852,7 +1367,15 @@ index e31563b1..04add3f7 100644
          binding.intentMinLengthSlider.value = intentMinLength.toFloat().coerceAtMost(100f)
          updateIntentMinLengthInput(intentMinLength.toLong())
  
-@@ -170,6 +172,11 @@ internal class WarningConfigFormController(
+@@ -176,6 +178,7 @@ internal class WarningConfigFormController(
+ 
+         binding.warningMsgEdit.setText(config.message.joinToString(", "))
+         binding.switchVibrateBrightness.isChecked = config.vibrateAndIncBrightness
++        binding.switchShowBlockInfo.isChecked = config.showBlockInfo
+         binding.switchRestartWaitScreenOff.isChecked = config.restartWaitWhenScreenOff
+     }
+ 
+@@ -201,6 +204,11 @@ internal class WarningConfigFormController(
              updateUiVisibility(selectedChallengeIndex(), position, animate = true)
          }
  
@@ -864,7 +1387,7 @@ index e31563b1..04add3f7 100644
          setupNumericInput(
              binding.fixedTimeSlider,
              binding.fixedTimeInput,
-@@ -294,6 +301,10 @@ internal class WarningConfigFormController(
+@@ -503,6 +511,10 @@ internal class WarningConfigFormController(
              typingSentence = binding.typingSentenceEdit.text.toString(),
              isIntentRequirementEnabled = flags.isIntentRequirementEnabled,
              minIntentLength = numericInputValue(binding.intentMinLengthInput).toInt(),
@@ -875,7 +1398,15 @@ index e31563b1..04add3f7 100644
              isAdaptiveMathRequirementEnabled = flags.isAdaptiveMathRequirementEnabled,
              adaptiveMathQuestionCount = numericInputValue(binding.mathQuestionCountInput).toInt(),
              adaptiveMathStartingLevel = numericInputValue(binding.mathStartingLevelInput).toInt(),
-@@ -485,6 +496,7 @@ internal class WarningConfigFormController(
+@@ -515,6 +527,7 @@ internal class WarningConfigFormController(
+             focusGoalRequiredMinutes = numericInputValue(binding.focusGoalMinutesInput).toInt(),
+             proceedDelayInSecs = numericInputValue(binding.proceedDelayInput).toInt(),
+             vibrateAndIncBrightness = binding.switchVibrateBrightness.isChecked,
++            showBlockInfo = binding.switchShowBlockInfo.isChecked,
+             restartWaitWhenScreenOff = binding.switchRestartWaitScreenOff.isChecked,
+             proceedLimitEnabled = binding.proceedLimitSwitch.isChecked,
+             allowedProceeds = numericInputValue(binding.allowedProceedsInput).toInt(),
+@@ -720,6 +733,7 @@ internal class WarningConfigFormController(
          binding.qrSetupContainer.isVisible = false
          binding.nfcSetupContainer.isVisible = false
          binding.typingSetupContainer.isVisible = false
@@ -883,7 +1414,7 @@ index e31563b1..04add3f7 100644
          binding.mathSetupContainer.isVisible = false
          binding.externalConditionLayout.isVisible = false
      }
-@@ -542,9 +554,11 @@ internal class WarningConfigFormController(
+@@ -777,9 +791,11 @@ internal class WarningConfigFormController(
          binding.typingSetupContainer.isVisible =
              challengeIndex == WarningUnlockSelectionMapper.EFFORT_INDEX &&
                  secondaryIndex == 1
@@ -897,7 +1428,7 @@ index e31563b1..04add3f7 100644
          binding.nfcSetupContainer.isVisible =
              challengeIndex == WarningUnlockSelectionMapper.EFFORT_INDEX &&
                  secondaryIndex == 3
-@@ -555,6 +569,15 @@ internal class WarningConfigFormController(
+@@ -790,6 +806,15 @@ internal class WarningConfigFormController(
                  secondaryIndex == 4
      }
  
@@ -913,33 +1444,311 @@ index e31563b1..04add3f7 100644
      private fun selectedChallengeIndex(): Int {
          val selectedTitle = binding.unlockChallengeDropdown.text.toString()
          return warningChallengeOptions.indexOfFirst { it.title == selectedTitle }
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/overlay/MindfulMessageOverlayManager.kt b/app/src/main/java/neth/iecal/curbox/ui/overlay/MindfulMessageOverlayManager.kt
+index bb21624b..0f57bf85 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/overlay/MindfulMessageOverlayManager.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/overlay/MindfulMessageOverlayManager.kt
+@@ -13,6 +13,8 @@ import android.widget.TextView
+ import kotlinx.coroutines.*
+ import neth.iecal.curbox.CrashLogger
+ import neth.iecal.curbox.R
++import neth.iecal.curbox.anti_stimulants.BlockInfo
++import neth.iecal.curbox.anti_stimulants.BlockInfoFormatter
+ import neth.iecal.curbox.anti_stimulants.MindfulMessageVariableValues
+ import neth.iecal.curbox.anti_stimulants.MindfulMessageVariables
+ import neth.iecal.curbox.data.db.AppDatabase
+@@ -41,11 +43,12 @@ class MindfulMessageOverlayManager(private val context: Context) {
+     fun startDisplaying(
+         pkgName: String,
+         config: MindfulMessageConfig,
+-        appGroups: List<AppGroup>
++        appGroups: List<AppGroup>,
++        blockInfo: (suspend () -> BlockInfo?)? = null
+     ) {
+         if (!isOverlayVisible || overlayView == null) {
+             setupView(config)
+-            startTicker(pkgName, config, appGroups)
++            startTicker(pkgName, config, appGroups, blockInfo)
+         }
+     }
+ 
+@@ -94,18 +97,32 @@ class MindfulMessageOverlayManager(private val context: Context) {
+         windowManager?.addView(overlayView, params)
+         isOverlayVisible = true
+ 
+-        overlayView?.viewTreeObserver?.addOnGlobalLayoutListener(object :
++        centerOnNextLayout(config)
++    }
++
++    /**
++     * Centers the prompt on its saved position once it has been measured. Runs again when the
++     * first real text replaces the one-line placeholder, so a tall message stays on screen.
++     */
++    private fun centerOnNextLayout(config: MindfulMessageConfig) {
++        val view = overlayView ?: return
++        view.viewTreeObserver?.addOnGlobalLayoutListener(object :
+             ViewTreeObserver.OnGlobalLayoutListener {
+             override fun onGlobalLayout() {
+-                overlayView?.viewTreeObserver?.removeOnGlobalLayoutListener(this)
+-                val vw = overlayView?.width ?: 0
+-                val vh = overlayView?.height ?: 0
++                view.viewTreeObserver?.removeOnGlobalLayoutListener(this)
++                val params = layoutParams ?: return
++                if (overlayView !== view) return
++                val dm = context.resources.displayMetrics
++                val screenWidth = dm.widthPixels
++                val screenHeight = dm.heightPixels
++                val vw = view.width
++                val vh = view.height
+                 params.x = ((screenWidth * config.positionX) - vw / 2f)
+                     .toInt().coerceIn(0, (screenWidth - vw).coerceAtLeast(0))
+                 params.y = ((screenHeight * config.positionY) - vh / 2f)
+                     .toInt().coerceIn(0, (screenHeight - vh).coerceAtLeast(0))
+                 try {
+-                    windowManager?.updateViewLayout(overlayView, params)
++                    windowManager?.updateViewLayout(view, params)
+                 } catch (_: Exception) {}
+             }
+         })
+@@ -114,8 +131,13 @@ class MindfulMessageOverlayManager(private val context: Context) {
+     private fun startTicker(
+         pkgName: String,
+         config: MindfulMessageConfig,
+-        appGroups: List<AppGroup>
++        appGroups: List<AppGroup>,
++        blockInfo: (suspend () -> BlockInfo?)?
+     ) {
++        val usesBlockInfo = blockInfo != null && BlockInfoFormatter.usesPlaceholders(config.messages)
++        var info: BlockInfo? = null
++        var infoReadAt = 0L
++        var hasRealText = false
+         updateJob?.cancel()
+         val appName = runCatching {
+             val appInfo = context.packageManager.getApplicationInfo(pkgName, 0)
+@@ -148,8 +170,19 @@ class MindfulMessageOverlayManager(private val context: Context) {
+                             yesterdayStats.associate { it.packageName to it.totalTime }
+                         val appStat = todayStats.find { it.packageName == pkgName }
+ 
++                        val now = System.currentTimeMillis()
++                        if (usesBlockInfo && now - infoReadAt >= BLOCK_INFO_REFRESH_MS) {
++                            info = runCatching { blockInfo?.invoke() }.getOrNull()
++                            infoReadAt = now
++                        }
++                        // Without a block (a picked app, a deleted group) the placeholders read "-"
++                        val template = if (usesBlockInfo) {
++                            BlockInfoFormatter.fill(config.messages, info ?: BlockInfo(), now)
++                        } else {
++                            config.messages
++                        }
+                         MindfulMessageVariables.format(
+-                            template = config.messages,
++                            template = template,
+                             values = MindfulMessageVariableValues(
+                                 appName = appName,
+                                 appUsageTodayMs = appStat?.totalTime ?: 0L,
+@@ -168,6 +201,10 @@ class MindfulMessageOverlayManager(private val context: Context) {
+                     }
+ 
+                     textView?.text = formatted
++                    if (!hasRealText) {
++                        hasRealText = true
++                        centerOnNextLayout(config)
++                    }
+ 
+                     delay(1000)
+                 }
+@@ -189,4 +226,8 @@ class MindfulMessageOverlayManager(private val context: Context) {
+             isOverlayVisible = false
+         }
+     }
++
++    private companion object {
++        const val BLOCK_INFO_REFRESH_MS = 10_000L
++    }
+ }
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/BlockUsage.kt b/app/src/main/java/neth/iecal/curbox/utils/BlockUsage.kt
+new file mode 100644
+index 00000000..623b5d22
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/utils/BlockUsage.kt
+@@ -0,0 +1,105 @@
++package neth.iecal.curbox.utils
++
++import android.content.Context
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import neth.iecal.curbox.anti_stimulants.BlockInfo
++import neth.iecal.curbox.data.db.AppDatabase
++import neth.iecal.curbox.data.models.AppGroup
++import neth.iecal.curbox.data.models.AppUsageConfig
++import neth.iecal.curbox.data.models.KeywordGroup
++import java.util.Calendar
++
++/**
++ * A block's usage left and when it refills, counted the way the blockers count it: all of the
++ * block's apps (or matching websites) together, inside the block's current schedule window.
++ * Pass groups with their linked hours resolved ([withResolvedLinks]).
++ */
++object BlockUsage {
++
++    fun limitMinutesForToday(usage: AppUsageConfig, nowMs: Long = System.currentTimeMillis()): Long {
++        if (usage.isDailyUniform) return usage.uniformLimit
++        val day = Calendar.getInstance().apply { timeInMillis = nowMs }.get(Calendar.DAY_OF_WEEK) - 1
++        return usage.dailyLimits.getOrElse(day) { 0L }
++    }
++
++    /** The apps a group blocks: its own list, or every launchable app except its allowed ones. */
++    fun blockedPackages(context: Context, group: AppGroup, allGroups: List<AppGroup>): Set<String> =
++        if (group.allAppsExcept.enabled) {
++            LaunchableApps.blockable(context) - LinkedBlocksResolver.allowedPackages(group, allGroups)
++        } else {
++            group.selectedPackages.map { it.trim() }.toSet()
++        }
++
++    suspend fun appGroupInfo(
++        context: Context,
++        group: AppGroup,
++        allGroups: List<AppGroup>,
++        waitsResetAt: Long,
++        nowMs: Long = System.currentTimeMillis(),
++        blockedPackages: Set<String>? = null
++    ): BlockInfo {
++        val config = group.config
++        val window = config?.schedule?.activeWindow(nowMs)
++        val limitMs = config?.let { limitMinutesForToday(it.usage, nowMs) * 60_000L } ?: 0L
++        // "On each open" groups and groups outside their hours do not count usage
++        val usageLeft = if (window != null && limitMs > 0L && !group.warningScreenConfig.isOnOpenConfig) {
++            val packages = blockedPackages ?: withContext(Dispatchers.IO) {
++                blockedPackages(context, group, allGroups)
++            }
++            val used = UsageStatsHelper(context).getForegroundUsageBetween(
++                packages,
++                window.startMs,
++                minOf(nowMs, window.endMs),
++                nowMs
++            )
++            (limitMs - used).coerceAtLeast(0L)
++        } else {
++            null
++        }
++        return BlockInfo(
++            blockName = group.name,
++            usageLeftMs = usageLeft,
++            usageResetsAt = if (usageLeft != null) window?.endMs ?: 0L else 0L,
++            waitsResetAt = waitsResetAt
++        )
++    }
++
++    suspend fun keywordGroupInfo(
++        context: Context,
++        group: KeywordGroup,
++        nowMs: Long = System.currentTimeMillis()
++    ): BlockInfo {
++        val config = group.config
++        val window = config?.schedule?.activeWindow(nowMs)
++        val limitMs = config?.let { limitMinutesForToday(it.usage, nowMs) * 60_000L } ?: 0L
++        val usageLeft = if (window != null && limitMs > 0L) {
++            val used = withContext(Dispatchers.IO) {
++                val patterns = KeywordMatcher.compileKeywords(group.selectedKeywords)
++                val usageEndMs = minOf(nowMs, window.endMs)
++                val zone = java.time.ZoneId.systemDefault()
++                val startDate = java.time.Instant.ofEpochMilli(window.startMs).atZone(zone).toLocalDate()
++                val endDate = java.time.Instant.ofEpochMilli(usageEndMs).atZone(zone).toLocalDate()
++                val dates = buildList {
++                    var date = startDate
++                    while (!date.isAfter(endDate)) {
++                        add(TimeTools.dayKey(date))
++                        date = date.plusDays(1)
++                    }
++                }
++                val rows = AppDatabase.getInstance(context.applicationContext).websiteStatsDao()
++                    .getStatsForDates(dates)
++                    .filter { KeywordMatcher.matchesPatterns(patterns, it.urlIdentifier) }
++                WebsiteUsageWindow.sum(rows, window.startMs, usageEndMs, nowMs)
++            }
++            (limitMs - used).coerceAtLeast(0L)
++        } else {
++            null
++        }
++        return BlockInfo(
++            blockName = group.name,
++            usageLeftMs = usageLeft,
++            usageResetsAt = if (usageLeft != null) window?.endMs ?: 0L else 0L
++        )
++    }
++}
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-index 9917d6df..b700126a 100755
+index 6bf8a81f..cb14ed48 100755
 --- a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-@@ -1,6 +1,7 @@
- package neth.iecal.curbox.utils
+@@ -2,6 +2,7 @@ package neth.iecal.curbox.utils
  
+ import neth.iecal.curbox.data.models.UnlockWaitSettings
  import com.google.gson.Gson
 +import neth.iecal.curbox.anti_stimulants.UnlockIntentRules
  import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
  import neth.iecal.curbox.data.models.AppBlockingType
  import neth.iecal.curbox.data.models.AppGroup
-@@ -192,7 +193,12 @@ object RestrictionComparator {
+@@ -42,7 +43,8 @@ object RestrictionComparator {
+         return try {
+             when (field) {
+                 GatedSettingsField.APP_GROUPS ->
+-                    linkedGroups(current, proposed, appGroupsFirst = true)
++                    linkedGroups(current, proposed, appGroupsFirst = true) &&
++                        invertedPromptTargetsKept(current, proposed)
+                 GatedSettingsField.AUTO_DND_GROUPS ->
+                     autoDndGroups(current.autoDndGroups, proposed.autoDndGroups)
+                 GatedSettingsField.REEL_BLOCKER ->
+@@ -276,9 +278,39 @@ object RestrictionComparator {
+         }
+     }
  
++    /**
++     * A gentle prompt on "all apps NOT in" a group shows on fewer apps when the group blocks more,
++     * so for those groups adding apps (or allowing fewer in an "all apps except" group) is weaker.
++     */
++    fun invertedPromptTargetsKept(current: Settings, proposed: Settings): Boolean {
++        val config = current.mindfulMessageConfig
++        if (!config.isActive) return true
++        return config.invertedAppGroupIds.filter { it in config.selectedAppGroupIds }.all { id ->
++            val o = current.blockedAppGroups.find { it.id == id } ?: return@all true
++            val n = proposed.blockedAppGroups.find { it.id == id } ?: return@all false
++            when {
++                o.allAppsExcept.enabled != n.allAppsExcept.enabled -> false
++                o.allAppsExcept.enabled ->
++                    LinkedBlocksResolver.allowedPackages(n, proposed.blockedAppGroups)
++                        .containsAll(LinkedBlocksResolver.allowedPackages(o, current.blockedAppGroups))
++                else ->
++                    o.selectedPackages.map { it.trim() }.toSet()
++                        .containsAll(n.selectedPackages.map { it.trim() }.toSet())
++            }
++        }
++    }
++
      fun mindfulMessages(old: MindfulMessageConfig, new: MindfulMessageConfig): Boolean {
          if (!old.isActive) return true
 -        return new.isActive && new.selectedApps.containsAll(old.selectedApps)
 +        return new.isActive && new.selectedApps.containsAll(old.selectedApps) &&
 +            new.selectedAppGroupIds.containsAll(old.selectedAppGroupIds) &&
 +            new.selectedKeywordGroupIds.containsAll(old.selectedKeywordGroupIds) &&
++            // A kept group switching between "its apps" and "all apps not in it" targets
++            // different apps, so it waits out the delay either way.
++            old.selectedAppGroupIds.all { (it in old.invertedAppGroupIds) == (it in new.invertedAppGroupIds) } &&
 +            // Showing picked groups only in their block hours shows the prompt less often.
 +            (!new.groupsOnlyDuringBlockHours || old.groupsOnlyDuringBlockHours ||
 +                (old.selectedAppGroupIds.isEmpty() && old.selectedKeywordGroupIds.isEmpty()))
      }
  
      fun sipStretch(old: SipStretchConfig, new: SipStretchConfig): Boolean {
-@@ -365,7 +371,8 @@ object RestrictionComparator {
+@@ -440,6 +472,7 @@ object RestrictionComparator {
+         val dialogHiddenOk = !o.isWarningDialogHidden || n.isWarningDialogHidden
+         val proceedDelayOk = n.proceedDelayInSecs >= o.proceedDelayInSecs
+         val vibrateOk = !o.vibrateAndIncBrightness || n.vibrateAndIncBrightness
++        val blockInfoOk = !o.showBlockInfo || n.showBlockInfo
+         val restartWaitOk = !o.restartWaitWhenScreenOff || n.restartWaitWhenScreenOff
+         val oldWait = UnlockWaitSettings.of(o)
+         val newWait = UnlockWaitSettings.of(n)
+@@ -462,7 +495,8 @@ object RestrictionComparator {
          val qrOk = unlockKeysOk(o.isQrUnlockRequirementEnabled, n.isQrUnlockRequirementEnabled, o.qrKeys, n.qrKeys)
          val nfcOk = unlockKeysOk(o.isNfcUnlockRequirementEnabled, n.isNfcUnlockRequirementEnabled, o.nfcKeys, n.nfcKeys)
          val typingOk = !o.isTypingRequirementEnabled || n.isTypingRequirementEnabled
@@ -949,7 +1758,7 @@ index 9917d6df..b700126a 100755
          val adaptiveMathOk = !o.isAdaptiveMathRequirementEnabled ||
              n.isAdaptiveMathRequirementEnabled
          val adaptiveMathQuestionCountOk = when {
-@@ -387,8 +394,8 @@ object RestrictionComparator {
+@@ -484,13 +518,13 @@ object RestrictionComparator {
              else -> true
          }
          val intentMinLengthOk = when {
@@ -960,6 +1769,33 @@ index 9917d6df..b700126a 100755
          }
  
          return onEachOpenOk && cooldownOk && dynamicIntervalOk &&
+             proceedDisabledOk && dialogHiddenOk &&
+-            proceedDelayOk && vibrateOk && restartWaitOk && proceedLimitOk && unlockGapOk && qrOk && nfcOk && typingOk && intentOk &&
++            proceedDelayOk && vibrateOk && blockInfoOk && restartWaitOk && proceedLimitOk && unlockGapOk && qrOk && nfcOk && typingOk && intentOk &&
+             adaptiveMathOk && adaptiveMathQuestionCountOk && adaptiveMathStartingLevelOk &&
+             focusGoalOk && intentMinLengthOk
+     }
+diff --git a/app/src/main/res/layout/dialog_warning_overlay.xml b/app/src/main/res/layout/dialog_warning_overlay.xml
+index ac508e5d..efe3c46c 100644
+--- a/app/src/main/res/layout/dialog_warning_overlay.xml
++++ b/app/src/main/res/layout/dialog_warning_overlay.xml
+@@ -17,6 +17,16 @@
+         android:textSize="24sp"
+         android:textStyle="bold" />
+ 
++    <TextView
++        android:id="@+id/block_info"
++        style="@style/TextAppearance.Material3.BodySmall"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:gravity="center"
++        android:paddingHorizontal="8dp"
++        tools:text="Work · 12m left today · usage resets in 3h 10m · waits reset in 5h 40m"
++        android:visibility="gone" />
++
+     <TextView
+         android:id="@+id/proceeds_left"
+         style="@style/TextAppearance.Material3.BodyMedium"
 diff --git a/app/src/main/res/layout/fragment_mindful_messages.xml b/app/src/main/res/layout/fragment_mindful_messages.xml
 index c9d0c654..53647d54 100644
 --- a/app/src/main/res/layout/fragment_mindful_messages.xml
@@ -1041,10 +1877,10 @@ index c9d0c654..53647d54 100644
  
              <com.google.android.material.textfield.TextInputLayout
 diff --git a/app/src/main/res/layout/fragment_warning_config.xml b/app/src/main/res/layout/fragment_warning_config.xml
-index 55cb2280..d0cb9ae4 100755
+index 5d8a1533..870944bf 100755
 --- a/app/src/main/res/layout/fragment_warning_config.xml
 +++ b/app/src/main/res/layout/fragment_warning_config.xml
-@@ -336,6 +336,37 @@
+@@ -419,6 +419,37 @@
              </LinearLayout>
          </com.google.android.material.card.MaterialCardView>
  
@@ -1082,7 +1918,7 @@ index 55cb2280..d0cb9ae4 100755
          <com.google.android.material.card.MaterialCardView
              android:id="@+id/intent_setup_container"
              style="@style/Widget.Material3.CardView.Outlined"
-@@ -385,7 +416,7 @@
+@@ -468,7 +499,7 @@
                      android:layout_width="match_parent"
                      android:layout_height="wrap_content"
                      android:stepSize="1.0"
@@ -1091,12 +1927,43 @@ index 55cb2280..d0cb9ae4 100755
                      android:valueFrom="1.0"
                      android:valueTo="100.0" />
  
+@@ -616,7 +647,8 @@
+                         android:layout_width="match_parent"
+                         android:layout_height="wrap_content"
+                         android:layout_marginBottom="16dp"
+-                        android:hint="@string/hint_custom_warning">
++                        android:hint="@string/hint_custom_warning"
++                        app:helperText="@string/warning_msg_placeholders_hint">
+ 
+                         <com.google.android.material.textfield.TextInputEditText
+                             android:id="@+id/warning_msg_edit"
+@@ -890,6 +922,20 @@
+                             android:valueTo="240.0" />
+                     </LinearLayout>
+ 
++                    <com.google.android.material.switchmaterial.SwitchMaterial
++                        android:id="@+id/switch_show_block_info"
++                        style="@style/TextAppearance.Material3.TitleSmall"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:layout_marginTop="8dp"
++                        android:text="@string/label_show_block_info" />
++
++                    <TextView
++                        style="@style/TextAppearance.Material3.BodySmall"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:text="@string/summary_show_block_info" />
++
+                     <com.google.android.material.switchmaterial.SwitchMaterial
+                         android:id="@+id/switch_vibrate_brightness"
+                         style="@style/TextAppearance.Material3.TitleSmall"
 diff --git a/app/src/main/res/values/unlock_intent_strings.xml b/app/src/main/res/values/unlock_intent_strings.xml
 new file mode 100644
-index 00000000..61db531f
+index 00000000..3340265b
 --- /dev/null
 +++ b/app/src/main/res/values/unlock_intent_strings.xml
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,22 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<!-- Strings for the unlock intent patch (curbox-patcher), kept apart so other patches to
 +     strings.xml still apply cleanly. -->
@@ -1112,14 +1979,19 @@ index 00000000..61db531f
 +    <string name="gentle_prompt_no_groups">No groups yet. Make one in the app or keyword blocker first.</string>
 +    <string name="gentle_prompt_only_block_hours">Only during the group\'s block hours</string>
 +    <string name="gentle_prompt_only_block_hours_desc">A picked group counts only while it is switched on and inside its schedule. Picked apps and stated intents always show.</string>
-+    <string name="gentle_prompt_intent_hint">An intent you state when unlocking shows at the top of the prompt. Put {intent} in the message to place it yourself.</string>
++    <string name="gentle_prompt_intent_hint">An intent you state when unlocking shows at the top of the prompt. Put {intent} in the message to place it yourself. For the block this screen belongs to: {block}, {time_left_today}, {usage_resets_in}, {waits_reset_in}.</string>
++    <string name="label_show_block_info">Show block info</string>
++    <string name="summary_show_block_info">Under the message: this block\'s name, usage left today, and when the usage limit and the unlock waits reset.</string>
++    <string name="warning_msg_placeholders_hint">Separate messages with commas. You can use {block}, {time_left_today}, {usage_resets_in} and {waits_reset_in}.</string>
++    <string name="gentle_prompt_target_mode_title">Show the prompt on</string>
++    <string name="gentle_prompt_target_mode_not_in_group">All apps NOT in %1$s</string>
 +</resources>
 diff --git a/app/src/test/java/neth/iecal/curbox/anti_stimulants/StatedIntentTest.kt b/app/src/test/java/neth/iecal/curbox/anti_stimulants/StatedIntentTest.kt
 new file mode 100644
-index 00000000..fd0da416
+index 00000000..04a3caf5
 --- /dev/null
 +++ b/app/src/test/java/neth/iecal/curbox/anti_stimulants/StatedIntentTest.kt
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,323 @@
 +package neth.iecal.curbox.anti_stimulants
 +
 +import com.google.gson.Gson
@@ -1331,7 +2203,7 @@ index 00000000..fd0da416
 +            GentlePromptRules.template(message, isTarget = true, intentText = "reply to Sam")
 +        )
 +        assertEquals(
-+            "Why: Your intent: reply to Sam",
++            "Why: reply to Sam",
 +            GentlePromptRules.template("Why: {intent}", isTarget = true, intentText = "reply to Sam")
 +        )
 +        assertEquals(
@@ -1341,6 +2213,106 @@ index 00000000..fd0da416
 +        assertEquals(message, GentlePromptRules.template(message, isTarget = true, intentText = null))
 +        assertEquals("Why?", GentlePromptRules.template("{intent}\nWhy?", isTarget = true, intentText = null))
 +        assertNull(GentlePromptRules.template(message, isTarget = false, intentText = null))
++    }
++
++    @Test
++    fun linesAfterTheIntentStayInThePrompt() {
++        val message = "Intent: {intent}\nIs this important?\nUsed: {app_usage_today}"
++        assertEquals(
++            "Intent: reply to Sam\nIs this important?\nUsed: {app_usage_today}",
++            GentlePromptRules.template(message, isTarget = true, intentText = "reply to Sam")
++        )
++        // Without an intent the intent line is left out, and the rest stays
++        assertEquals(
++            "Is this important?\nUsed: {app_usage_today}",
++            GentlePromptRules.template(message, isTarget = true, intentText = null)
++        )
++    }
++
++    @Test
++    fun aMessageOfOnlyTheIntentShowsNothingWithoutAnIntent() {
++        assertNull(GentlePromptRules.template("Intent: {intent}", isTarget = true, intentText = null))
++    }
++
++    @Test
++    fun addingAppsToAnInvertedTargetGroupWaitsOutTheDelay() {
++        val prompts = MindfulMessageConfig(
++            isActive = true,
++            selectedAppGroupIds = listOf("social"),
++            invertedAppGroupIds = listOf("social")
++        )
++        val current = neth.iecal.curbox.data.models.Settings(
++            mindfulMessageConfig = prompts,
++            blockedAppGroups = listOf(social)
++        )
++        val moreApps = current.copy(blockedAppGroups = listOf(social.copy(selectedPackages = listOf("ig", "x", "yt"))))
++        val fewerApps = current.copy(blockedAppGroups = listOf(social.copy(selectedPackages = listOf("ig"))))
++        assertFalse(RestrictionComparator.invertedPromptTargetsKept(current, moreApps))
++        assertTrue(RestrictionComparator.invertedPromptTargetsKept(current, fewerApps))
++        // Without inverted targets, the group may grow freely
++        val normal = current.copy(mindfulMessageConfig = prompts.copy(invertedAppGroupIds = emptyList()))
++        assertTrue(RestrictionComparator.invertedPromptTargetsKept(normal, moreApps.copy(mindfulMessageConfig = normal.mindfulMessageConfig)))
++    }
++
++    // --- per group target mode ---
++
++    private val launchable = setOf("ig", "x", "yt", "mail", "maps")
++
++    @Test
++    fun invertedGroupTargetsEveryAppOutsideTheGroup() {
++        val config = MindfulMessageConfig(
++            isActive = true,
++            selectedAppGroupIds = listOf("social"),
++            invertedAppGroupIds = listOf("social")
++        )
++        val groups = listOf(social)
++        assertFalse(GentlePromptRules.isTarget("ig", config, groups, emptySet(), launchable = launchable))
++        assertTrue(GentlePromptRules.isTarget("mail", config, groups, emptySet(), launchable = launchable))
++        // Apps that are never blocked (home screen, keyboard) are not launchable targets
++        assertFalse(GentlePromptRules.isTarget("launcher", config, groups, emptySet(), launchable = launchable))
++        assertEquals(
++            PromptMatch(appGroupId = "social"),
++            GentlePromptRules.match("maps", config, groups, emptySet(), launchable = launchable)
++        )
++    }
++
++    @Test
++    fun groupTargetsUseTheAppsTheGroupReallyBlocks() {
++        // An "all apps except" group keeps an old hidden list; the resolved set is what counts
++        val allExcept = social.copy(selectedPackages = listOf("stale"))
++        val config = MindfulMessageConfig(isActive = true, selectedAppGroupIds = listOf("social"))
++        val resolved = mapOf("social" to setOf("yt", "maps"))
++        assertTrue(GentlePromptRules.isTarget("yt", config, listOf(allExcept), emptySet(), groupPackages = resolved))
++        assertFalse(GentlePromptRules.isTarget("stale", config, listOf(allExcept), emptySet(), groupPackages = resolved))
++    }
++
++    @Test
++    fun switchingATargetToAllExceptWaitsOutTheDelay() {
++        val old = MindfulMessageConfig(isActive = true, selectedAppGroupIds = listOf("a"))
++        val inverted = old.copy(invertedAppGroupIds = listOf("a"))
++        assertFalse(RestrictionComparator.mindfulMessages(old, inverted))
++        assertFalse(RestrictionComparator.mindfulMessages(inverted, old))
++        assertTrue(RestrictionComparator.mindfulMessages(inverted, inverted))
++    }
++
++    @Test
++    fun blockPlaceholdersAreFilled() {
++        val info = BlockInfo(
++            blockName = "Work",
++            usageLeftMs = 12 * 60_000L,
++            usageResetsAt = 3 * 3_600_000L + 10 * 60_000L,
++            waitsResetAt = 0L
++        )
++        assertEquals(
++            "Work: 12m left, resets in 3h 10m, waits -",
++            BlockInfoFormatter.fill(
++                "{block}: {time_left_today} left, resets in {usage_resets_in}, waits {waits_reset_in}",
++                info,
++                nowMs = 0L
++            )
++        )
++        assertEquals("Work · 12m left today · usage resets in 3h 10m", BlockInfoFormatter.infoLine(info, 0L))
++        assertEquals("no placeholders", BlockInfoFormatter.fill("no placeholders", BlockInfo(), 0L))
 +    }
 +}
 -- 
