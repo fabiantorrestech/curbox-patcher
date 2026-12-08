@@ -1,90 +1,111 @@
-From 2bce623743fc8a73c1c7b9e229d7eb14e2e3e357 Mon Sep 17 00:00:00 2001
+From c27646a0ba3ece6cafc36917477fae423d94a1eb Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Sat, 14 Nov 2026 02:17:34 -0600
-Subject: [PATCH] feat(app blocker): growing wait between unlocks and emergency
- unlock
+Subject: [PATCH] feat(app blocker): one unlock wait (cooldown + growing wait),
+ live timeline, emergency unlock
 
-App groups can now make you wait after each unlock before the next one:
-1, 2, 3 minutes and so on (first wait, step and longest wait per group).
-The wait starts when the unlock ends (for "on each open", when you leave
-the apps) and starts over at a per weekday "day end" time.
+App groups get one wait to get back in after an unlock: a fixed "Cooldown
+timer (for attempts)" that starts when the unlock ends, then the wait
+before Proceed, which grows by a set number of seconds after each unlock
+up to a cap. Both start over at a per weekday "day end" time. The
+warning screen shows one countdown with the time you can get in; when
+Curbox's own unlock limit holds you back longer, it names that instead
+and counts it in the total.
+
+Configure Warning Screen has an unlock timeline pinned above the form:
+up to 8 simulated unlocks (free use, cooldown or unlock limit, wait,
+unlock), updated live as the values change.
+
+Settings saved with the earlier growing gap (start, step, max minutes)
+are read through UnlockWaitSettings.of so that no unlock waits less
+than before: the old start becomes the cooldown, the old step grows the
+wait before Proceed, and the old max is added to its cap.
 
 An optional emergency password unlocks a group right away, skipping the
-wait, limits and challenges, a set number of times per day. It does not
+waits, limits and challenges, a set number of times per day. It does not
 grow the wait.
 
-Gap state lives in the app blocker service process. The day end times
+Wait state lives in the app blocker service process. The day end times
 (UNLOCK_GAP) and the emergency password with its daily count
 (EMERGENCY_UNLOCK) are two separate gated settings, so weaker changes
-wait out the settings change delay and a stricter change to one (such as
-removing the password) applies right away even while the other has a
-change waiting. A data migration splits a pending UNLOCK_GAP change saved
-by an earlier build of this patch, which held the whole config, into the
-two fields.
+wait out the settings change delay and a stricter change to one applies
+right away even while the other has a change waiting. A data migration
+splits a pending UNLOCK_GAP change saved by an earlier build of this
+patch, which held the whole config, into the two fields.
 
-A wait never runs past the next day end, day ends are set as wall clock
-times so daylight saving nights do not move them, and the share sheet and
-permission dialog no longer end an "on each open" unlock.
+A cooldown never runs past the next day end, day ends are set as wall
+clock times so daylight saving nights do not move them, and the share
+sheet and permission dialog no longer end an "on each open" unlock.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01AeXNKkBfqarSMLZWk676Bs
+Claude-Session: https://claude.ai/code/session_01AeXNKnFXKcDkCie7732Lzs
 ---
- .../neth/iecal/curbox/blockers/AppBlocker.kt  | 110 ++++++++-
+ .../neth/iecal/curbox/blockers/AppBlocker.kt  | 121 ++++++-
  .../neth/iecal/curbox/data/models/Settings.kt |   3 +-
  .../data/models/SettingsChangeDelayConfig.kt  |   5 +-
- .../curbox/data/models/UnlockGapConfig.kt     |  93 ++++++++
- .../curbox/data/models/WarningScreenConfig.kt |   7 +
- .../hardcoded/TransientSystemPackages.kt      |  15 ++
+ .../curbox/data/models/UnlockGapConfig.kt     | 265 ++++++++++++++++
+ .../curbox/data/models/WarningScreenConfig.kt |  19 ++
+ .../hardcoded/TransientSystemPackages.kt      |  15 +
  .../curbox/ui/activity/FragmentActivity.kt    |   2 +
- .../curbox/ui/activity/WarningActivity.kt     | 160 ++++++++++++-
+ .../curbox/ui/activity/WarningActivity.kt     | 297 ++++++++++++++++--
  .../main/reducers/ReducersFragment.kt         |   8 +
- .../reducers/advanced/UnlockGapFragment.kt    | 221 ++++++++++++++++++
- .../shared/WarningConfigFormController.kt     |  74 +++++-
- .../java/neth/iecal/curbox/utils/DataStore.kt |  89 ++++++-
- .../curbox/utils/RestrictionComparator.kt     |  30 ++-
- .../iecal/curbox/utils/SettingsBackupCodec.kt |   6 +
+ .../reducers/advanced/UnlockGapFragment.kt    | 221 +++++++++++++
+ .../appBlocker/CreateAppGroupFragment.kt      |  11 +-
+ .../shared/WarningConfigFormController.kt     | 255 ++++++++++++++-
+ .../shared/WarningConfigFragment.kt           |  20 +-
+ .../curbox/ui/views/UnlockTimelineView.kt     | 126 ++++++++
+ .../java/neth/iecal/curbox/utils/DataStore.kt |  89 +++++-
+ .../curbox/utils/RestrictionComparator.kt     |  33 +-
+ .../iecal/curbox/utils/SettingsBackupCodec.kt |   7 +
  .../curbox/utils/SettingsChangeDelayUtils.kt  |   2 +
  .../res/layout/dialog_warning_overlay.xml     |  20 ++
- app/src/main/res/layout/fragment_reducers.xml |  63 +++++
- .../main/res/layout/fragment_unlock_gap.xml   | 174 ++++++++++++++
- .../res/layout/fragment_warning_config.xml    | 115 +++++++++
- app/src/main/res/values/strings.xml           |  37 +++
- 20 files changed, 1227 insertions(+), 7 deletions(-)
+ app/src/main/res/layout/fragment_reducers.xml |  63 ++++
+ .../main/res/layout/fragment_unlock_gap.xml   | 174 ++++++++++
+ .../res/layout/fragment_warning_config.xml    | 212 ++++++++++++-
+ app/src/main/res/values/strings.xml           |  55 ++++
+ .../curbox/data/models/UnlockWaitPlanTest.kt  | 161 ++++++++++
+ 24 files changed, 2141 insertions(+), 43 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/data/models/UnlockGapConfig.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/hardcoded/TransientSystemPackages.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/UnlockGapFragment.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/ui/views/UnlockTimelineView.kt
  create mode 100644 app/src/main/res/layout/fragment_unlock_gap.xml
+ create mode 100644 app/src/test/java/neth/iecal/curbox/data/models/UnlockWaitPlanTest.kt
 
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
-index 1ba0e17b..98bb3e60 100644
+index d19f2590..a3123a9e 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
-@@ -22,7 +22,10 @@ import neth.iecal.curbox.R
+@@ -22,7 +22,12 @@ import neth.iecal.curbox.R
  import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
  import neth.iecal.curbox.data.models.AppGroupConfig
  import neth.iecal.curbox.data.models.AppUsageConfig
 +import neth.iecal.curbox.data.models.UnlockGapConfig
 +import neth.iecal.curbox.data.models.UnlockGapSchedule
++import neth.iecal.curbox.data.models.UnlockWaitPlan
++import neth.iecal.curbox.data.models.UnlockWaitSettings
  import neth.iecal.curbox.data.models.upgradeLegacyAppGroupConfigs
 +import neth.iecal.curbox.hardcoded.TRANSIENT_SYSTEM_PACKAGES
  import neth.iecal.curbox.services.BaseBlockingService
  import neth.iecal.curbox.ui.activity.WarningActivity
  import neth.iecal.curbox.utils.AppSuspendHelper
-@@ -55,6 +58,13 @@ class AppBlocker : BaseBlocker() {
+@@ -56,6 +61,15 @@ class AppBlocker : BaseBlocker() {
          const val INTENT_ACTION_WARNING_SCREEN_VISIBILITY =
              "neth.iecal.curbox.appblocker.warning_screen_visibility"
          const val EXTRA_WARNING_SCREEN_VISIBLE = "warning_screen_visible"
 +
 +        /** Cooldown intent extra: the unlock came from the emergency password. */
 +        const val EXTRA_EMERGENCY = "emergency"
-+        /** Warning screen extras for the growing wait between unlocks. */
-+        const val EXTRA_UNLOCK_GAP_ENDS_AT = "unlock_gap_ends_at"
-+        const val EXTRA_NEXT_UNLOCK_GAP_MN = "next_unlock_gap_mn"
++        /** Warning screen extras for the unlock wait: cooldown end and the wait before Proceed. */
++        const val EXTRA_COOLDOWN_ENDS_AT = "unlock_cooldown_ends_at"
++        const val EXTRA_ENTRY_WAIT_SECS = "unlock_entry_wait_secs"
++        const val EXTRA_NEXT_ENTRY_WAIT_SECS = "unlock_next_entry_wait_secs"
++        const val EXTRA_NEXT_COOLDOWN_MN = "unlock_next_cooldown_mn"
 +        const val EXTRA_EMERGENCY_UNLOCKS_LEFT = "emergency_unlocks_left"
          private const val TARGET_EVENTS_MASK = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
      }
  
-@@ -77,6 +87,9 @@ class AppBlocker : BaseBlocker() {
+@@ -79,6 +93,9 @@ class AppBlocker : BaseBlocker() {
      // Holds the warning config last shown per group, used for the cooldown intent's default duration.
      private val appBlockerWarningScrnConfgs = ConcurrentHashMap<String, AppBlockerWarningScreenConfig>()
  
@@ -94,7 +115,7 @@ index 1ba0e17b..98bb3e60 100644
      private lateinit var usageStats : UsageStatsHelper
      private var lastPackage = ""
      private lateinit var service: BaseBlockingService
-@@ -111,6 +124,12 @@ class AppBlocker : BaseBlocker() {
+@@ -117,6 +134,12 @@ class AppBlocker : BaseBlocker() {
          }
          if (!service.isActivePackage(packageName)) return
  
@@ -107,7 +128,7 @@ index 1ba0e17b..98bb3e60 100644
          clearFinishedOnEachOpenSessions(packageName)
  
          val now = System.currentTimeMillis()
-@@ -206,7 +225,10 @@ class AppBlocker : BaseBlocker() {
+@@ -233,7 +256,10 @@ class AppBlocker : BaseBlocker() {
              .map(AppGroupEntry::groupId)
              .distinct()
              .filter(cooldownGroupsList::containsKey)
@@ -119,15 +140,15 @@ index 1ba0e17b..98bb3e60 100644
      }
  
      // All senders are in this app, including its other processes (the same UID).
-@@ -248,6 +270,7 @@ class AppBlocker : BaseBlocker() {
+@@ -275,6 +301,7 @@ class AppBlocker : BaseBlocker() {
          settingsJob = CoroutineScope(Dispatchers.IO).launch {
              service.dataStoreManager.settings.collectLatest { settings ->
                  Log.d("AppBlocker", "Settings updated, groups count: ${settings.blockedAppGroups.size}")
 +                unlockGapConfig = settings.unlockGapConfig
  
                  val newBlockedAppsList = ConcurrentHashMap<String, MutableList<AppGroupEntry>>()
-                 settings.blockedAppGroups.upgradeLegacyAppGroupConfigs().forEach { group ->
-@@ -313,11 +336,84 @@ class AppBlocker : BaseBlocker() {
+                 val linkedGroups = neth.iecal.curbox.utils.LinkedBlocksResolver.resolve(
+@@ -350,11 +377,83 @@ class AppBlocker : BaseBlocker() {
              currentTimeMillis + durationMillis
          }
  
@@ -177,16 +198,15 @@ index 1ba0e17b..98bb3e60 100644
 +        }
 +    }
 +
-+    /** When the next unlock of this group is allowed, or 0 when there is no wait. */
-+    private fun unlockGapEndsAt(groupId: String, config: AppBlockerWarningScreenConfig, now: Long): Long {
-+        if (!config.isUnlockGapEnabled) return 0L
-+        val streak = unlockStreak(groupId, now)
-+        if (streak == 0) return 0L
++    /** When this group's cooldown after its last unlock is over, or 0 when there is none. */
++    private fun cooldownEndsAt(groupId: String, settings: UnlockWaitSettings, now: Long): Long {
++        if (unlockStreak(groupId, now) == 0) return 0L
 +        val unlockEnd = prefs.getLong("gap_unlock_end_$groupId", 0L)
-+        val gapMillis = UnlockGapSchedule.gapMinutes(config, streak) * 60_000L
-+        val gapEnd = if (unlockEnd > Long.MAX_VALUE - gapMillis) Long.MAX_VALUE else unlockEnd + gapMillis
-+        // The streak starts over at the day end, so the wait must not run past it
-+        return minOf(gapEnd, UnlockGapSchedule.nextDayEndAfter(now, unlockGapConfig))
++        return UnlockWaitPlan.cooldownEndsAt(
++            settings,
++            unlockEnd,
++            UnlockGapSchedule.nextDayEndAfter(now, unlockGapConfig)
++        )
 +    }
 +
 +    private fun emergencyUnlockTimesSince(dayStart: Long): List<Long> =
@@ -212,28 +232,36 @@ index 1ba0e17b..98bb3e60 100644
      private fun getUsageLimitForToday(config: AppUsageConfig): Long {
          return if (config.isDailyUniform) {
              config.uniformLimit
-@@ -445,6 +541,15 @@ class AppBlocker : BaseBlocker() {
+@@ -482,6 +581,18 @@ class AppBlocker : BaseBlocker() {
              if (warningConfig.isWarningDialogHidden) return
              isWarningScreenVisible = true
  
 +            val now = System.currentTimeMillis()
-+            val unlockGapEndsAt = unlockGapEndsAt(groupId, warningConfig, now)
-+            val nextUnlockGapMinutes = if (warningConfig.isUnlockGapEnabled) {
-+                UnlockGapSchedule.gapMinutes(warningConfig, unlockStreak(groupId, now) + 1)
++            val waitSettings = UnlockWaitSettings.of(warningConfig)
++            val streak = unlockStreak(groupId, now)
++            val cooldownEndsAt = cooldownEndsAt(groupId, waitSettings, now)
++            val entryWaitSecs = UnlockWaitPlan.entryWaitSecs(waitSettings, streak)
++            val nextEntryWaitSecs = if (waitSettings.enabled) {
++                UnlockWaitPlan.entryWaitSecs(waitSettings, streak + 1)
 +            } else {
-+                0L
++                -1
 +            }
 +            val emergencyUnlocksLeft = emergencyUnlocksLeft(now)
 +
              handler.postDelayed({
                  val dialogIntent = Intent(service, WarningActivity::class.java).apply {
                      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-@@ -455,6 +560,9 @@ class AppBlocker : BaseBlocker() {
+@@ -492,6 +603,14 @@ class AppBlocker : BaseBlocker() {
                          "warning_config",
                          Gson().toJson(warningConfig)
                      )
-+                    putExtra(EXTRA_UNLOCK_GAP_ENDS_AT, unlockGapEndsAt)
-+                    putExtra(EXTRA_NEXT_UNLOCK_GAP_MN, nextUnlockGapMinutes)
++                    putExtra(EXTRA_COOLDOWN_ENDS_AT, cooldownEndsAt)
++                    putExtra(EXTRA_ENTRY_WAIT_SECS, entryWaitSecs)
++                    putExtra(EXTRA_NEXT_ENTRY_WAIT_SECS, nextEntryWaitSecs)
++                    putExtra(
++                        EXTRA_NEXT_COOLDOWN_MN,
++                        if (waitSettings.enabled) waitSettings.cooldownMn else 0
++                    )
 +                    putExtra(EXTRA_EMERGENCY_UNLOCKS_LEFT, emergencyUnlocksLeft)
                  }
                  service.startActivity(dialogIntent)
@@ -268,10 +296,10 @@ index d58320d5..63a84f88 100644
  /**
 diff --git a/app/src/main/java/neth/iecal/curbox/data/models/UnlockGapConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/UnlockGapConfig.kt
 new file mode 100644
-index 00000000..fefbcd5d
+index 00000000..b846fc8e
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/data/models/UnlockGapConfig.kt
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,265 @@
 +package neth.iecal.curbox.data.models
 +
 +import java.util.Calendar
@@ -331,15 +359,6 @@ index 00000000..fefbcd5d
 +            .filter { it > now }
 +            .minOrNull() ?: Long.MAX_VALUE
 +
-+    /** Gap in minutes after the [unlockNumber]th unlock of the day, counting from 1. */
-+    fun gapMinutes(config: AppBlockerWarningScreenConfig, unlockNumber: Int): Long {
-+        if (unlockNumber <= 0) return 0L
-+        val start = config.unlockGapStartMn.coerceAtLeast(0).toLong()
-+        val step = config.unlockGapStepMn.coerceAtLeast(0).toLong()
-+        val max = config.unlockGapMaxMn.coerceAtLeast(0).toLong()
-+        return minOf(start + step * (unlockNumber - 1), max)
-+    }
-+
 +    /**
 +     * The day end of the weekday [dayOffset] days from [now], on the following morning. Set as a
 +     * wall clock time, so a daylight saving change that night does not move it by an hour.
@@ -365,19 +384,212 @@ index 00000000..fefbcd5d
 +            set(Calendar.MILLISECOND, 0)
 +        }
 +}
++
++/**
++ * A group's unlock wait as one model: a cooldown after each unlock ends, then the wait before
++ * Proceed, which grows by [entryStepSecs] after each unlock up to [entryMaxSecs].
++ */
++data class UnlockWaitSettings(
++    val enabled: Boolean,
++    val entryBaseSecs: Int,
++    val cooldownMn: Int,
++    val entryStepSecs: Int,
++    val entryMaxSecs: Int
++) {
++    companion object {
++        const val CURRENT_MODEL = 1
++
++        /**
++         * Reads a group's wait. Settings saved before the single model kept a growing cooldown
++         * (start, step, max minutes) in front of a fixed wait; they convert so that no unlock
++         * waits less than it did before: the old start becomes the cooldown, the old step grows
++         * the wait before Proceed instead, and the old longest gap is added to its cap.
++         */
++        fun of(config: AppBlockerWarningScreenConfig): UnlockWaitSettings {
++            val base = config.proceedDelayInSecs.coerceAtLeast(0)
++            if (config.unlockWaitModel >= CURRENT_MODEL) {
++                return UnlockWaitSettings(
++                    enabled = config.isUnlockGapEnabled,
++                    entryBaseSecs = base,
++                    cooldownMn = config.cooldownMn.coerceAtLeast(0),
++                    entryStepSecs = config.entryWaitStepSecs.coerceAtLeast(0),
++                    entryMaxSecs = config.entryWaitMaxSecs.coerceAtLeast(0)
++                )
++            }
++            val oldMax = config.unlockGapMaxMn.coerceAtLeast(0).toLong()
++            return UnlockWaitSettings(
++                enabled = config.isUnlockGapEnabled,
++                entryBaseSecs = base,
++                cooldownMn = config.unlockGapStartMn.coerceAtLeast(0),
++                entryStepSecs = (config.unlockGapStepMn.coerceAtLeast(0).toLong() * 60L)
++                    .coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
++                entryMaxSecs = (base + oldMax * 60L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
++            )
++        }
++    }
++}
++
++/** What holds the next unlock back right now. */
++enum class UnlockWaitPhase { COOLDOWN, UNLOCK_LIMIT, ENTRY_WAIT }
++
++/** When the next unlock is possible: clock-time holds first, then the wait before Proceed. */
++data class UnlockWaitStatus(
++    /** The current clock-time hold, or [UnlockWaitPhase.ENTRY_WAIT] when there is none. */
++    val phase: UnlockWaitPhase,
++    /** When the clock-time holds (cooldown and unlock limit) are over; [now] when there are none. */
++    val gateEndsAt: Long,
++    val entryWaitSecs: Int,
++    /** When Proceed is ready, if the wait before Proceed is watched to the end without a break. */
++    val readyAt: Long
++)
++
++/** One unlock in a simulated day, for the settings timeline. Times are ms from the first attempt. */
++data class UnlockLap(
++    val number: Int,
++    val attemptAt: Long,
++    /** A clock-time hold before the wait: cooldown or unlock limit, or none. */
++    val holdMs: Long,
++    val holdPhase: UnlockWaitPhase?,
++    val entryWaitMs: Long,
++    val unlockAt: Long,
++    val sessionMs: Long,
++    val sessionEndsAt: Long,
++    val atCap: Boolean
++)
++
++object UnlockWaitPlan {
++
++    /** The wait before Proceed after [unlocksToday] unlocks since the day end. */
++    fun entryWaitSecs(settings: UnlockWaitSettings, unlocksToday: Int): Int {
++        val base = settings.entryBaseSecs.coerceAtLeast(0).toLong()
++        if (!settings.enabled || unlocksToday <= 0) return base.toInt()
++        val cap = maxOf(settings.entryMaxSecs.toLong(), base)
++        val grown = base + settings.entryStepSecs.coerceAtLeast(0).toLong() * unlocksToday
++        return minOf(grown, cap).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
++    }
++
++    /** When the cooldown after an unlock that ended at [unlockEnd] is over, or 0 when there is none. */
++    fun cooldownEndsAt(settings: UnlockWaitSettings, unlockEnd: Long, nextDayEnd: Long): Long {
++        if (!settings.enabled || settings.cooldownMn <= 0 || unlockEnd <= 0L) return 0L
++        val cooldownMs = settings.cooldownMn.toLong() * 60_000L
++        val end = if (unlockEnd > Long.MAX_VALUE - cooldownMs) Long.MAX_VALUE else unlockEnd + cooldownMs
++        // The cooldown starts over at the day end, so it must not run past it
++        return minOf(end, nextDayEnd)
++    }
++
++    /**
++     * When an unlock limit of [allowed] per [windowMs] frees a slot, given earlier unlock times,
++     * or 0 when a slot is free at [now].
++     */
++    fun unlockLimitFreeAt(history: List<Long>, allowed: Int, windowMs: Long, now: Long): Long {
++        if (allowed <= 0 || windowMs <= 0L) return 0L
++        val recent = recentUnlocks(history, windowMs, now).sorted()
++        if (recent.size < allowed) return 0L
++        // The slot frees when enough of the recent unlocks leave the window
++        val leaving = recent[recent.size - allowed]
++        return if (leaving > Long.MAX_VALUE - windowMs) Long.MAX_VALUE else leaving + windowMs
++    }
++
++    /** The unlocks still inside an unlock limit window of [windowMs] at [now]. */
++    fun recentUnlocks(history: List<Long>, windowMs: Long, now: Long): List<Long> =
++        history.filter { now - it < windowMs }
++
++    /** A wait as m:ss, or h:mm:ss from an hour up. */
++    fun formatWait(totalSeconds: Long): String {
++        val secs = totalSeconds.coerceAtLeast(0L)
++        val hours = secs / 3600
++        val minutes = (secs % 3600) / 60
++        val seconds = secs % 60
++        return if (hours > 0) {
++            String.format(java.util.Locale.getDefault(), "%d:%02d:%02d", hours, minutes, seconds)
++        } else {
++            String.format(java.util.Locale.getDefault(), "%d:%02d", minutes, seconds)
++        }
++    }
++
++    fun status(
++        now: Long,
++        cooldownEndsAt: Long,
++        unlockLimitFreeAt: Long,
++        entryWaitSecs: Int
++    ): UnlockWaitStatus {
++        val gate = maxOf(now, cooldownEndsAt, unlockLimitFreeAt)
++        val phase = when {
++            gate <= now -> UnlockWaitPhase.ENTRY_WAIT
++            unlockLimitFreeAt >= cooldownEndsAt -> UnlockWaitPhase.UNLOCK_LIMIT
++            else -> UnlockWaitPhase.COOLDOWN
++        }
++        val entry = entryWaitSecs.coerceAtLeast(0)
++        return UnlockWaitStatus(phase, gate, entry, gate + entry * 1000L)
++    }
++
++    /**
++     * Simulates [laps] unlocks taken as soon as each is allowed, from a fresh day. [sessionMs] is
++     * how long each unlock lasts; with an unlock limit, [allowedUnlocks] per [limitWindowMs].
++     * Stops early at [dayLengthMs] (the day end resets everything).
++     */
++    fun simulate(
++        settings: UnlockWaitSettings,
++        sessionMs: Long,
++        allowedUnlocks: Int,
++        limitWindowMs: Long,
++        laps: Int,
++        dayLengthMs: Long = Long.MAX_VALUE
++    ): List<UnlockLap> {
++        val result = mutableListOf<UnlockLap>()
++        val unlockTimes = mutableListOf<Long>()
++        var attemptAt = 0L
++        var previousEnd = 0L
++        for (index in 0 until laps.coerceAtLeast(0)) {
++            val cooldownEnd = if (index == 0) 0L else cooldownEndsAt(settings, previousEnd, Long.MAX_VALUE)
++            val limitFree = unlockLimitFreeAt(unlockTimes, allowedUnlocks, limitWindowMs, attemptAt)
++            val status = status(attemptAt, cooldownEnd, limitFree, entryWaitSecs(settings, index))
++            if (status.readyAt >= dayLengthMs) break
++            val session = sessionMs.coerceAtLeast(0L)
++            val cap = maxOf(settings.entryMaxSecs, settings.entryBaseSecs)
++            result += UnlockLap(
++                number = index + 1,
++                attemptAt = attemptAt,
++                holdMs = status.gateEndsAt - attemptAt,
++                holdPhase = status.phase.takeIf { it != UnlockWaitPhase.ENTRY_WAIT },
++                entryWaitMs = status.entryWaitSecs * 1000L,
++                unlockAt = status.readyAt,
++                sessionMs = session,
++                sessionEndsAt = status.readyAt + session,
++                atCap = settings.enabled && settings.entryStepSecs > 0 && status.entryWaitSecs >= cap
++            )
++            unlockTimes += status.readyAt
++            previousEnd = status.readyAt + session
++            attemptAt = previousEnd
++        }
++        return result
++    }
++}
 diff --git a/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt
-index 4dca2361..63e58ac0 100755
+index 4dca2361..c226fea9 100755
 --- a/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt
 +++ b/app/src/main/java/neth/iecal/curbox/data/models/WarningScreenConfig.kt
-@@ -37,6 +37,13 @@ data class AppBlockerWarningScreenConfig(
+@@ -37,6 +37,25 @@ data class AppBlockerWarningScreenConfig(
      /** For app groups, grant access only for the current selected-app session. */
      val isOnOpenConfig: Boolean = false,
      val externalUnlockCondition: ExternalUnlockCondition? = null,
-+    /** For app groups, wait longer after each unlock before the next one. Resets at the day end. */
++    /**
++     * For app groups: a cooldown after each unlock ends, and a wait before Proceed that grows after
++     * each unlock. Both start over at the day end. See [UnlockWaitPlan].
++     */
 +    val isUnlockGapEnabled: Boolean = false,
++    /** Old growing wait between unlocks (minutes). Only read to convert settings saved before [unlockWaitModel] 1. */
 +    val unlockGapStartMn: Int = 1,
 +    val unlockGapStepMn: Int = 1,
 +    val unlockGapMaxMn: Int = 30,
++    /** "Cooldown timer (for attempts)": fixed minutes after an unlock ends before the next attempt. */
++    val cooldownMn: Int = 0,
++    /** Seconds added to the wait before Proceed after each unlock. */
++    val entryWaitStepSecs: Int = 60,
++    /** The longest the wait before Proceed can grow to, in seconds. */
++    val entryWaitMaxSecs: Int = 600,
++    /** 0: settings from before the single wait model, read through [UnlockWaitSettings.of]. 1: current. */
++    val unlockWaitModel: Int = 0,
 +    /** Keep the screen on during the wait, and start the wait over if the screen turns off. */
 +    val restartWaitWhenScreenOff: Boolean = false,
  )
@@ -425,7 +637,7 @@ index 2f8bd95c..c0daeed4 100644
                  }
                  fragment.arguments = intent.extras
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
-index c622b59a..e7e24efe 100755
+index c622b59a..18727b63 100755
 --- a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
 @@ -22,6 +22,8 @@ import androidx.appcompat.app.AppCompatActivity
@@ -445,7 +657,17 @@ index c622b59a..e7e24efe 100755
  import neth.iecal.curbox.utils.DataStoreManager
  import neth.iecal.curbox.utils.FocusGoalProgress
  import java.util.Calendar
-@@ -132,6 +135,11 @@ class WarningActivity : AppCompatActivity() {
+@@ -56,6 +59,9 @@ import androidx.core.widget.doAfterTextChanged
+ import com.google.android.material.color.MaterialColors
+ import neth.iecal.curbox.anti_stimulants.MindfulMessage
+ import neth.iecal.curbox.data.models.UrgeSurfConfig
++import neth.iecal.curbox.data.models.UnlockWaitPhase
++import neth.iecal.curbox.data.models.UnlockWaitPlan
++import neth.iecal.curbox.data.models.UnlockWaitStatus
+ 
+ class WarningActivity : AppCompatActivity() {
+ 
+@@ -132,6 +138,12 @@ class WarningActivity : AppCompatActivity() {
      }
  
      private var proceedTimer: CountDownTimer? = null
@@ -453,23 +675,118 @@ index c622b59a..e7e24efe 100755
 +    private var restartWaitWhenScreenOff = false
 +    private var isProceedWaitRunning = false
 +    private var isProceedWaitInterrupted = false
++    private var isActivityStopped = false
 +    private var isProceedHiddenByFocusGoal = false
      private var dialog: AlertDialog? = null
  
      private var vibrator: Vibrator? = null
-@@ -192,7 +200,11 @@ class WarningActivity : AppCompatActivity() {
+@@ -192,33 +204,46 @@ class WarningActivity : AppCompatActivity() {
  
          externalCondition = warningScreenConfig.externalUnlockCondition
          externalWarningConfig = warningScreenConfig
 +        restartWaitWhenScreenOff = warningScreenConfig.restartWaitWhenScreenOff
          val targetId = intent.getStringExtra("result_id") ?: ""
-+        val unlockGapEndsAt = intent.getLongExtra(AppBlocker.EXTRA_UNLOCK_GAP_ENDS_AT, 0L)
-+        val nextUnlockGapMinutes = intent.getLongExtra(AppBlocker.EXTRA_NEXT_UNLOCK_GAP_MN, 0L)
+-        var isProceedLimitExceeded = false
+-        var timeUntilNextProceedMn = 0L
++        val cooldownEndsAt = intent.getLongExtra(AppBlocker.EXTRA_COOLDOWN_ENDS_AT, 0L)
++        val entryWaitSecs = intent.getIntExtra(
++            AppBlocker.EXTRA_ENTRY_WAIT_SECS,
++            warningScreenConfig.proceedDelayInSecs
++        ).coerceAtLeast(0)
++        val nextEntryWaitSecs = intent.getIntExtra(AppBlocker.EXTRA_NEXT_ENTRY_WAIT_SECS, -1)
++        val nextCooldownMn = intent.getIntExtra(AppBlocker.EXTRA_NEXT_COOLDOWN_MN, 0)
 +        val emergencyUnlocksLeft = intent.getIntExtra(AppBlocker.EXTRA_EMERGENCY_UNLOCKS_LEFT, 0)
-         var isProceedLimitExceeded = false
-         var timeUntilNextProceedMn = 0L
++        var unlockLimitFreeAt = 0L
          var proceedsLeft = -1
-@@ -266,6 +278,8 @@ class WarningActivity : AppCompatActivity() {
+ 
+         if (warningScreenConfig.proceedLimitEnabled && targetId.isNotEmpty()) {
+             val limitPrefs = getSharedPreferences("proceed_limits", Context.MODE_PRIVATE)
+             val historyString = limitPrefs.getString("proceeds_$targetId", "") ?: ""
+-            val history = historyString.split(",").mapNotNull { it.toLongOrNull() }.toMutableList()
++            val history = historyString.split(",").mapNotNull { it.toLongOrNull() }
+ 
+             val nowTime = System.currentTimeMillis()
+             val windowMillis = warningScreenConfig.proceedsTimeWindowMn * 60_000L
+-            val validHistory = history.filter { nowTime - it < windowMillis }
+-
+-            if (validHistory.size >= warningScreenConfig.allowedProceeds) {
+-                isProceedLimitExceeded = true
+-                val oldestProceed = validHistory.minOrNull() ?: nowTime
+-                val expirationTime = if (windowMillis > Long.MAX_VALUE - oldestProceed) {
+-                    Long.MAX_VALUE
+-                } else {
+-                    oldestProceed + windowMillis
+-                }
+-                timeUntilNextProceedMn = (expirationTime - nowTime + 59_999) / 60_000L
+-            } else {
+-                proceedsLeft = warningScreenConfig.allowedProceeds - validHistory.size
++            unlockLimitFreeAt = UnlockWaitPlan.unlockLimitFreeAt(
++                history,
++                warningScreenConfig.allowedProceeds,
++                windowMillis,
++                nowTime
++            )
++            if (unlockLimitFreeAt <= nowTime) {
++                proceedsLeft = warningScreenConfig.allowedProceeds -
++                    UnlockWaitPlan.recentUnlocks(history, windowMillis, nowTime).size
+             }
+         }
++        // A limit of 0 unlocks never frees a slot: nothing to count down to
++        val isLimitZero = warningScreenConfig.proceedLimitEnabled && warningScreenConfig.allowedProceeds <= 0
++        val waitStatus = UnlockWaitPlan.status(
++            System.currentTimeMillis(),
++            cooldownEndsAt,
++            unlockLimitFreeAt,
++            entryWaitSecs
++        )
++        val isProceedLimitExceeded = waitStatus.phase == UnlockWaitPhase.UNLOCK_LIMIT
+ 
+         if (warningScreenConfig.vibrateAndIncBrightness) {
+             val layoutParams = window.attributes
+@@ -231,10 +256,7 @@ class WarningActivity : AppCompatActivity() {
+         binding = DialogWarningOverlayBinding.inflate(layoutInflater)
+         isFocusGoalRequired = warningScreenConfig.isFocusGoalRequirementEnabled
+         isFocusGoalVerified = !isFocusGoalRequired
+-        if (isFocusGoalRequired &&
+-            !warningScreenConfig.isProceedDisabled &&
+-            !isProceedLimitExceeded
+-        ) {
++        if (isFocusGoalRequired && !warningScreenConfig.isProceedDisabled) {
+             setupFocusGoalRequirement(warningScreenConfig)
+         }
+         val isHomePressRequested = intent.getBooleanExtra("is_press_home", false)
+@@ -243,29 +265,28 @@ class WarningActivity : AppCompatActivity() {
+         val isDialogCancelable =
+             mode != Constants.WARNING_SCREEN_MODE_APP_BLOCKER || isHomePressRequested
+ 
+-        if (warningScreenConfig.isProceedDisabled || isProceedLimitExceeded) {
++        if (warningScreenConfig.isProceedDisabled || isLimitZero) {
+             binding.btnProceed.visibility = View.GONE
+             binding.btnCancel.setText(R.string.okay)
+-            if (isProceedLimitExceeded) {
+-                binding.proceedSeconds.visibility = View.VISIBLE
+-                binding.proceedSeconds.text = getString(R.string.warning_proceed_limit_reached, warningScreenConfig.allowedProceeds, warningScreenConfig.proceedsTimeWindowMn, timeUntilNextProceedMn)
+-            } else {
+-                binding.proceedSeconds.visibility = View.GONE
+-            }
+-
++            binding.proceedSeconds.visibility = View.GONE
+         } else {
+             if (proceedsLeft >= 0) {
+                 binding.proceedsLeft.visibility = View.VISIBLE
+                 binding.proceedsLeft.text = getString(R.string.warning_proceeds_left, proceedsLeft, warningScreenConfig.allowedProceeds)
+             }
+             proceedTimer =
+-                object : CountDownTimer(warningScreenConfig.proceedDelayInSecs * 1000L, 1000) {
++                object : CountDownTimer(entryWaitSecs * 1000L, 1000) {
+                     override fun onTick(millisUntilFinished: Long) {
+-                        binding.proceedSeconds.text =
+-                            getString(R.string.proceed_in, millisUntilFinished / 1000)
++                        binding.proceedSeconds.text = getString(
++                            R.string.warning_unlock_entry_wait,
++                            formatWait((millisUntilFinished + 999) / 1000),
++                            formatClock(System.currentTimeMillis() + millisUntilFinished)
++                        )
                      }
  
                      override fun onFinish() {
@@ -478,26 +795,30 @@ index c622b59a..e7e24efe 100755
                          binding.btnProceed.let { button ->
                              if (!warningScreenConfig.isOnOpenConfig &&
                                  !warningScreenConfig.isQrUnlockRequirementEnabled &&
-@@ -362,7 +376,37 @@ class WarningActivity : AppCompatActivity() {
+@@ -362,7 +383,41 @@ class WarningActivity : AppCompatActivity() {
                          }
                          binding.proceedSeconds.visibility = View.GONE
                      }
 -                }.start()
 +                }
 +
-+            val unlockGapRemaining = unlockGapEndsAt - System.currentTimeMillis()
-+            if (unlockGapRemaining > 0) {
-+                startUnlockGapCountdown(unlockGapRemaining)
++            if (waitStatus.phase != UnlockWaitPhase.ENTRY_WAIT) {
++                if (isProceedLimitExceeded) binding.btnCancel.setText(R.string.okay)
++                startHoldCountdown(waitStatus, warningScreenConfig)
 +            } else {
 +                startProceedWait()
 +            }
-+            if (nextUnlockGapMinutes > 0) {
++            if (nextEntryWaitSecs >= 0) {
 +                binding.unlockGapNext.visibility = View.VISIBLE
-+                binding.unlockGapNext.text = resources.getQuantityString(
-+                    R.plurals.warning_unlock_gap_next,
-+                    nextUnlockGapMinutes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-+                    nextUnlockGapMinutes
-+                )
++                binding.unlockGapNext.text = if (nextCooldownMn > 0) {
++                    getString(
++                        R.string.warning_unlock_next,
++                        formatWait(nextCooldownMn * 60L),
++                        formatWait(nextEntryWaitSecs.toLong())
++                    )
++                } else {
++                    getString(R.string.warning_unlock_next_no_cooldown, formatWait(nextEntryWaitSecs.toLong()))
++                }
 +            }
 +        }
 +
@@ -517,29 +838,87 @@ index c622b59a..e7e24efe 100755
          }
  
          dialog = MaterialAlertDialogBuilder(this)
-@@ -613,6 +657,115 @@ class WarningActivity : AppCompatActivity() {
+@@ -613,6 +668,179 @@ class WarningActivity : AppCompatActivity() {
          }
      }
  
-+    /** Hides Proceed until the wait after the last unlock is over, then starts the normal wait. */
-+    private fun startUnlockGapCountdown(remainingMillis: Long) {
++    /**
++     * Hides Proceed while a clock-time hold (the cooldown or the unlock limit) runs, showing one
++     * countdown to when Proceed will be ready, then starts the wait before Proceed.
++     */
++    private fun startHoldCountdown(
++        status: UnlockWaitStatus,
++        config: AppBlockerWarningScreenConfig
++    ) {
 +        binding.btnProceed.visibility = View.GONE
 +        binding.proceedSeconds.visibility = View.VISIBLE
-+        unlockGapTimer = object : CountDownTimer(remainingMillis.coerceAtMost(MAX_UNLOCK_GAP_MS), 1000) {
++        val remainingMillis = status.gateEndsAt - System.currentTimeMillis()
++        // Long holds (a multi-day unlock limit) restart the timer in steps; the text uses the real end
++        unlockGapTimer = object : CountDownTimer(remainingMillis.coerceIn(0L, MAX_UNLOCK_GAP_MS), 1000) {
 +            override fun onTick(millisUntilFinished: Long) {
-+                val totalSeconds = (millisUntilFinished + 999) / 1000
-+                binding.proceedSeconds.text = getString(
-+                    R.string.warning_unlock_gap_wait,
-+                    totalSeconds / 60,
-+                    totalSeconds % 60
++                val now = System.currentTimeMillis()
++                val holdLeft = formatWait((status.gateEndsAt - now + 999) / 1000)
++                val phaseLine = if (status.phase == UnlockWaitPhase.UNLOCK_LIMIT) {
++                    getString(
++                        R.string.warning_unlock_phase_limit,
++                        config.allowedProceeds,
++                        formatWindow(config.proceedsTimeWindowMn),
++                        holdLeft
++                    )
++                } else {
++                    getString(R.string.warning_unlock_phase_cooldown, holdLeft)
++                }
++                val gateEnd = maxOf(now, status.gateEndsAt)
++                val readyAt = if (gateEnd > Long.MAX_VALUE - status.entryWaitSecs * 1000L) {
++                    Long.MAX_VALUE
++                } else {
++                    gateEnd + status.entryWaitSecs * 1000L
++                }
++                binding.proceedSeconds.text = phaseLine + "\n" + getString(
++                    R.string.warning_unlock_then_wait,
++                    formatWait(status.entryWaitSecs.toLong()),
++                    formatClock(readyAt)
 +                )
 +            }
 +
 +            override fun onFinish() {
-+                if (!isProceedHiddenByFocusGoal) binding.btnProceed.visibility = View.VISIBLE
-+                startProceedWait()
++                if (System.currentTimeMillis() < status.gateEndsAt) {
++                    startHoldCountdown(status, config)
++                    return
++                }
++                if (!isProceedHiddenByFocusGoal) {
++                    binding.btnProceed.visibility = View.VISIBLE
++                    binding.btnCancel.setText(R.string.cancel)
++                }
++                if (restartWaitWhenScreenOff && isActivityStopped) {
++                    // The wait before Proceed only counts while watched; start it on return
++                    isProceedWaitInterrupted = true
++                } else {
++                    startProceedWait()
++                }
 +            }
 +        }.start()
++    }
++
++    private fun formatWait(totalSeconds: Long): String = UnlockWaitPlan.formatWait(totalSeconds)
++
++    /** An unlock limit window in its own unit: 45 min, 2 h, 3 days. */
++    private fun formatWindow(minutes: Long): String = when {
++        minutes > 0 && minutes % (24 * 60) == 0L -> "${minutes / (24 * 60)} ${getString(R.string.unit_days).lowercase()}"
++        minutes > 0 && minutes % 60 == 0L -> "${minutes / 60} ${getString(R.string.unit_hours).lowercase()}"
++        else -> "$minutes ${getString(R.string.unit_minutes).lowercase()}"
++    }
++
++    /** A clock time in the user's 12 or 24 hour format, with the date when it is not today. */
++    private fun formatClock(epochMs: Long): String {
++        if (epochMs == Long.MAX_VALUE) return "-"
++        val date = java.util.Date(epochMs)
++        val time = android.text.format.DateFormat.getTimeFormat(this).format(date)
++        return if (android.text.format.DateUtils.isToday(epochMs)) {
++            time
++        } else {
++            android.text.format.DateFormat.getMediumDateFormat(this).format(date) + " " + time
++        }
 +    }
 +
 +    /** Starts the wait before Proceed, from its full length. */
@@ -552,8 +931,14 @@ index c622b59a..e7e24efe 100755
 +        timer.start()
 +    }
 +
++    override fun onStart() {
++        super.onStart()
++        isActivityStopped = false
++    }
++
 +    override fun onStop() {
 +        super.onStop()
++        isActivityStopped = true
 +        // With this option the wait only counts while the user stays on this screen
 +        if (restartWaitWhenScreenOff && isProceedWaitRunning) {
 +            proceedTimer?.cancel()
@@ -633,7 +1018,7 @@ index c622b59a..e7e24efe 100755
      private fun setupAdaptiveMathChallenge(questionCount: Int, startingLevel: Int) {
          val challenge = AdaptiveMathChallenge(
              requiredAnswers = questionCount.coerceIn(
-@@ -803,6 +956,7 @@ class WarningActivity : AppCompatActivity() {
+@@ -803,6 +1031,7 @@ class WarningActivity : AppCompatActivity() {
  
      private fun restrictFocusGoal(message: String) {
          binding.focusGoalStatus.text = message
@@ -641,7 +1026,7 @@ index c622b59a..e7e24efe 100755
          binding.btnProceed.visibility = View.GONE
          binding.btnCancel.setText(R.string.okay)
      }
-@@ -874,6 +1028,7 @@ class WarningActivity : AppCompatActivity() {
+@@ -874,6 +1103,7 @@ class WarningActivity : AppCompatActivity() {
          super.onDestroy()
          stopNfcUnlockScan()
          proceedTimer?.cancel()
@@ -649,7 +1034,7 @@ index c622b59a..e7e24efe 100755
          mathRetryTimer?.cancel()
          vibrator?.cancel()
          dialog?.dismiss()
-@@ -883,11 +1038,13 @@ class WarningActivity : AppCompatActivity() {
+@@ -883,11 +1113,13 @@ class WarningActivity : AppCompatActivity() {
          id: String,
          action: String,
          time: Int,
@@ -663,7 +1048,7 @@ index c622b59a..e7e24efe 100755
          if (onDelivered == null) {
              sendBroadcast(intent)
              return
-@@ -976,5 +1133,6 @@ class WarningActivity : AppCompatActivity() {
+@@ -976,5 +1208,6 @@ class WarningActivity : AppCompatActivity() {
          const val MAX_ADAPTIVE_MATH_LEVEL = 10
          const val MIN_FOCUS_GOAL_MINUTES = 15
          const val MAX_FOCUS_GOAL_MINUTES = 24 * 60
@@ -916,11 +1301,58 @@ index 00000000..68386d86
 +            .show()
 +    }
 +}
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
+index d925cf16..ba783ce6 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
+@@ -144,7 +144,16 @@ class CreateAppGroupFragment : Fragment() {
+                 viewModel.warningScrnConfig, 
+                 "result_warning_config",
+                 isNew = groupId == null,
+-                supportsOnEachOpen = true
++                supportsOnEachOpen = true,
++                usageLimitMinutes = viewModel.currentUsageConfig.let { usage ->
++                    if (usage.isDailyUniform) {
++                        usage.uniformLimit
++                    } else {
++                        usage.dailyLimits.getOrElse(
++                            java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK) - 1
++                        ) { 0L }
++                    }
++                }
+             )
+             parentFragmentManager.beginTransaction()
+                 .hide(this)
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt
-index e31563b1..9ece1d53 100644
+index e31563b1..b7972d72 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFormController.kt
-@@ -144,8 +144,23 @@ internal class WarningConfigFormController(
+@@ -14,6 +14,14 @@ import com.google.android.material.textfield.TextInputLayout
+ import neth.iecal.curbox.R
+ import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
+ import neth.iecal.curbox.data.models.ManualFocusGroup
++import neth.iecal.curbox.data.models.UnlockLap
++import neth.iecal.curbox.data.models.UnlockWaitPhase
++import neth.iecal.curbox.data.models.UnlockWaitPlan
++import neth.iecal.curbox.data.models.UnlockWaitSettings
++import neth.iecal.curbox.ui.views.UnlockTimelineView
++import android.text.SpannableStringBuilder
++import android.text.Spanned
++import android.text.style.ForegroundColorSpan
+ import neth.iecal.curbox.databinding.FragmentWarningConfigBinding
+ 
+ internal class WarningConfigFormController(
+@@ -35,6 +43,9 @@ internal class WarningConfigFormController(
+     private var selectedFocusGroupId = ""
+     private var selectedExternalCondition: ExternalUnlockCondition? = null
+     private var externalConditions: List<ExternalUnlockCondition> = emptyList()
++    private var timelineUsageLimitMs = 0L
++    private var timelineDayEnd: String? = null
++    private val timelineRefresh = Runnable { refreshTimeline() }
+ 
+     fun bindExternalConditions(conditions: List<ExternalUnlockCondition>) {
+         externalConditions = (conditions + listOfNotNull(selectedExternalCondition)).distinct()
+@@ -144,8 +155,28 @@ internal class WarningConfigFormController(
          )
          updateProceedWindowInput(initialInputValue)
  
@@ -928,15 +1360,20 @@ index e31563b1..9ece1d53 100644
 +        binding.unlockGapSwitch.isVisible = supportsOnEachOpen
 +        binding.unlockGapSwitch.isChecked = supportsOnEachOpen && config.isUnlockGapEnabled
 +        binding.unlockGapContainer.isVisible = binding.unlockGapSwitch.isChecked
-+        val unlockGapStart = config.unlockGapStartMn.coerceAtLeast(1)
-+        binding.unlockGapStartSlider.value = unlockGapStart.toFloat().coerceAtMost(60f)
-+        updateUnlockGapStartInput(unlockGapStart.toLong())
-+        val unlockGapStep = config.unlockGapStepMn.coerceAtLeast(0)
-+        binding.unlockGapStepSlider.value = unlockGapStep.toFloat().coerceAtMost(30f)
-+        updateUnlockGapStepInput(unlockGapStep.toLong())
-+        val unlockGapMax = config.unlockGapMaxMn.coerceAtLeast(1)
-+        binding.unlockGapMaxSlider.value = unlockGapMax.toFloat().coerceAtMost(240f)
-+        updateUnlockGapMaxInput(unlockGapMax.toLong())
++        // Older settings convert here, so saving the form never makes a wait shorter. With the
++        // waits off there is nothing to keep, so new groups start from the current defaults.
++        val unlockWait = UnlockWaitSettings.of(
++            if (config.isUnlockGapEnabled) config else config.copy(unlockWaitModel = UnlockWaitSettings.CURRENT_MODEL)
++        )
++        val cooldown = unlockWait.cooldownMn.coerceAtLeast(0)
++        binding.unlockGapStartSlider.value = cooldown.toFloat().coerceAtMost(60f)
++        updateUnlockGapStartInput(cooldown.toLong())
++        val entryStep = unlockWait.entryStepSecs.coerceAtLeast(0)
++        binding.unlockGapStepSlider.value = entryStep.toFloat().coerceAtMost(300f)
++        updateUnlockGapStepInput(entryStep.toLong())
++        val entryMaxMinutes = ((unlockWait.entryMaxSecs.toLong() + 59L) / 60L).coerceAtLeast(1L)
++        binding.unlockGapMaxSlider.value = entryMaxMinutes.toFloat().coerceAtMost(240f)
++        updateUnlockGapMaxInput(entryMaxMinutes)
 +
          binding.warningMsgEdit.setText(config.message.joinToString(", "))
          binding.switchVibrateBrightness.isChecked = config.vibrateAndIncBrightness
@@ -944,12 +1381,15 @@ index e31563b1..9ece1d53 100644
      }
  
      fun setupListeners(onSave: () -> Unit) {
-@@ -186,6 +201,27 @@ internal class WarningConfigFormController(
+@@ -185,7 +216,30 @@ internal class WarningConfigFormController(
+         )
          binding.proceedLimitSwitch.setOnCheckedChangeListener { _, isChecked ->
              binding.proceedLimitContainer.isVisible = isChecked
++            scheduleTimelineRefresh()
          }
 +        binding.unlockGapSwitch.setOnCheckedChangeListener { _, isChecked ->
 +            binding.unlockGapContainer.isVisible = isChecked
++            scheduleTimelineRefresh()
 +        }
 +        setupNumericInput(
 +            binding.unlockGapStartSlider,
@@ -972,7 +1412,178 @@ index e31563b1..9ece1d53 100644
          binding.switchOnEachOpen.setOnCheckedChangeListener { _, isChecked ->
              val challengeIndex = selectedChallengeIndex()
              if (isChecked && challengeIndex == WarningUnlockSelectionMapper.NO_EFFORT_INDEX) {
-@@ -306,12 +342,17 @@ internal class WarningConfigFormController(
+@@ -201,6 +255,7 @@ internal class WarningConfigFormController(
+                 animate = true
+             )
+             onEachOpenChanged()
++            scheduleTimelineRefresh()
+         }
+         setupNumericInput(
+             binding.allowedProceedsSlider,
+@@ -266,8 +321,162 @@ internal class WarningConfigFormController(
+                 .start()
+         }
+         binding.saveconfigs.setOnClickListener { onSave() }
++        setupTimeline()
++    }
++
++    /** The group's usage limit (0 for none) and the next day end, for the timeline. */
++    fun setTimelineContext(usageLimitMs: Long, dayEndLabel: String?) {
++        timelineUsageLimitMs = usageLimitMs.coerceAtLeast(0L)
++        timelineDayEnd = dayEndLabel
++        scheduleTimelineRefresh()
+     }
+ 
++    private fun setupTimeline() {
++        binding.timelineHeader.setOnClickListener {
++            val isVisible = binding.timelineScroll.isVisible
++            binding.timelineScroll.isVisible = !isVisible
++            binding.timelineArrow.animate().rotation(if (isVisible) 0f else 90f).start()
++        }
++        // At most a third of the screen, so the form keeps room (also with the keyboard open)
++        val maxTimelineHeight = fragment.resources.displayMetrics.heightPixels / 3
++        binding.timelineScroll.viewTreeObserver.addOnGlobalLayoutListener {
++            val params = binding.timelineScroll.layoutParams
++            val wanted = if (binding.timelineContent.height > maxTimelineHeight) {
++                maxTimelineHeight
++            } else {
++                android.view.ViewGroup.LayoutParams.WRAP_CONTENT
++            }
++            if (params.height != wanted) {
++                params.height = wanted
++                binding.timelineScroll.layoutParams = params
++            }
++        }
++        listOf(
++            binding.proceedDelayInput,
++            binding.fixedTimeInput,
++            binding.unlockGapStartInput,
++            binding.unlockGapStepInput,
++            binding.unlockGapMaxInput,
++            binding.allowedProceedsInput,
++            binding.proceedWindowInput
++        ).forEach { input -> input.doAfterTextChanged { scheduleTimelineRefresh() } }
++        binding.unlockChallengeDropdown.doAfterTextChanged { scheduleTimelineRefresh() }
++        binding.secondaryBehaviorDropdown.doAfterTextChanged { scheduleTimelineRefresh() }
++        scheduleTimelineRefresh()
++    }
++
++    private fun scheduleTimelineRefresh() {
++        binding.timelineCard.removeCallbacks(timelineRefresh)
++        binding.timelineCard.postDelayed(timelineRefresh, TIMELINE_DEBOUNCE_MS)
++    }
++
++    private fun refreshTimeline() {
++        if (!binding.timelineCard.isAttachedToWindow) return
++        val challengeIndex = selectedChallengeIndex()
++        binding.timelineCard.isVisible = challengeIndex != -1
++        if (challengeIndex == -1) return
++        if (challengeIndex == WarningUnlockSelectionMapper.NEVER_UNLOCK_INDEX) {
++            binding.unlockTimeline.setLaps(emptyList(), 0L)
++            binding.timelineLegend.isVisible = false
++            binding.timelineSummary.text = fragment.getString(R.string.timeline_never)
++            return
++        }
++        binding.timelineLegend.isVisible = true
++        val onEachOpen = isOnEachOpenEnabled()
++        val sessionMs = if (onEachOpen) {
++            ON_EACH_OPEN_SESSION_MS
++        } else {
++            numericInputValue(binding.fixedTimeInput).coerceIn(1L, Long.MAX_VALUE / 60_000L) * 60_000L
++        }
++        val settings = UnlockWaitSettings(
++            enabled = supportsOnEachOpen && binding.unlockGapSwitch.isChecked,
++            entryBaseSecs = numericInputValue(binding.proceedDelayInput).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
++            cooldownMn = numericInputValue(binding.unlockGapStartInput).coerceIn(0L, MAX_UNLOCK_GAP_MINUTES).toInt(),
++            entryStepSecs = numericInputValue(binding.unlockGapStepInput).coerceIn(0L, MAX_UNLOCK_GAP_MINUTES * 60L).toInt(),
++            entryMaxSecs = (numericInputValue(binding.unlockGapMaxInput).coerceIn(0L, MAX_UNLOCK_GAP_MINUTES + 60L) * 60L).toInt()
++        )
++        val limitOn = binding.proceedLimitSwitch.isChecked
++        val freeUseMs = if (!onEachOpen) timelineUsageLimitMs.coerceAtMost(DAY_MS) else 0L
++        val laps = UnlockWaitPlan.simulate(
++            settings,
++            sessionMs,
++            allowedUnlocks = if (limitOn) numericInputValue(binding.allowedProceedsInput).coerceIn(0L, 1_000L).toInt() else 0,
++            limitWindowMs = if (limitOn) {
++                (numericInputValue(binding.proceedWindowInput).coerceIn(0L, 100_000L) *
++                    minutesForUnit(selectedUnitIndex())).coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
++            } else {
++                0L
++            },
++            laps = TIMELINE_LAPS,
++            // The day starts with the free use, so the unlocks get what is left of it
++            dayLengthMs = (DAY_MS - freeUseMs).coerceAtLeast(0L)
++        )
++        binding.unlockTimeline.setLaps(laps, freeUseMs)
++        binding.timelineLegend.text = timelineLegend(
++            hasFreeUse = freeUseMs > 0L,
++            hasCooldown = laps.any { it.holdPhase == UnlockWaitPhase.COOLDOWN },
++            hasLimit = laps.any { it.holdPhase == UnlockWaitPhase.UNLOCK_LIMIT }
++        )
++        binding.timelineSummary.text = timelineSummary(laps, freeUseMs, onEachOpen)
++    }
++
++    private fun timelineLegend(hasFreeUse: Boolean, hasCooldown: Boolean, hasLimit: Boolean): CharSequence {
++        val items = buildList {
++            if (hasFreeUse) add(UnlockTimelineView.FREE_COLOR to R.string.timeline_legend_free)
++            if (hasCooldown) add(UnlockTimelineView.COOLDOWN_COLOR to R.string.timeline_legend_cooldown)
++            if (hasLimit) add(UnlockTimelineView.LIMIT_COLOR to R.string.timeline_legend_limit)
++            add(UnlockTimelineView.ENTRY_COLOR to R.string.timeline_legend_entry)
++            add(UnlockTimelineView.SESSION_COLOR to R.string.timeline_legend_session)
++        }
++        val text = SpannableStringBuilder()
++        items.forEach { (color, label) ->
++            if (text.isNotEmpty()) text.append("   ")
++            val start = text.length
++            text.append("\u25A0")
++            text.setSpan(ForegroundColorSpan(color), start, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
++            text.append(' ').append(fragment.getString(label))
++        }
++        return text
++    }
++
++    private fun timelineSummary(laps: List<UnlockLap>, freeUseMs: Long, onEachOpen: Boolean): String {
++        val lines = mutableListOf<String>()
++        if (freeUseMs > 0L) lines += fragment.getString(R.string.timeline_free_use, formatSpan(freeUseMs))
++        if (onEachOpen) lines += fragment.getString(R.string.timeline_on_each_open, formatSpan(ON_EACH_OPEN_SESSION_MS))
++        laps.forEach { lap ->
++            val inAt = formatSpan(freeUseMs + lap.unlockAt)
++            val session = formatSpan(lap.sessionMs)
++            val entry = formatSpan(lap.entryWaitMs)
++            var line = if (lap.holdPhase == null) {
++                fragment.getString(R.string.timeline_lap_first, lap.number, entry, inAt, session)
++            } else {
++                val word = if (lap.holdPhase == UnlockWaitPhase.UNLOCK_LIMIT) {
++                    R.string.timeline_word_limit
++                } else {
++                    R.string.timeline_word_cooldown
++                }
++                fragment.getString(
++                    R.string.timeline_lap_hold,
++                    lap.number,
++                    fragment.getString(word),
++                    formatSpan(lap.holdMs),
++                    entry,
++                    inAt,
++                    session
++                )
++            }
++            if (lap.atCap) line += " " + fragment.getString(R.string.timeline_longest)
++            lines += line
++        }
++        if (laps.lastOrNull()?.atCap == true) lines += fragment.getString(R.string.timeline_more)
++        timelineDayEnd?.let { lines += fragment.getString(R.string.timeline_day_end, it) }
++        return lines.joinToString("\n")
++    }
++
++    /** A length of time as h:mm:ss or m:ss. */
++    private fun formatSpan(millis: Long): String =
++        UnlockWaitPlan.formatWait((millis.coerceAtLeast(0L) + 999L) / 1000L)
++
+     fun createConfig(
+         qrKeys: Map<String, Long>,
+         nfcKeys: Map<String, Long>
+@@ -306,12 +515,19 @@ internal class WarningConfigFormController(
              focusGoalRequiredMinutes = numericInputValue(binding.focusGoalMinutesInput).toInt(),
              proceedDelayInSecs = numericInputValue(binding.proceedDelayInput).toInt(),
              vibrateAndIncBrightness = binding.switchVibrateBrightness.isChecked,
@@ -985,13 +1596,15 @@ index e31563b1..9ece1d53 100644
 -                selectedSecondaryIndex(selectedChallengeIndex()) == 5) selectedExternalCondition else null
 +                selectedSecondaryIndex(selectedChallengeIndex()) == 5) selectedExternalCondition else null,
 +            isUnlockGapEnabled = supportsOnEachOpen && binding.unlockGapSwitch.isChecked,
-+            unlockGapStartMn = numericInputValue(binding.unlockGapStartInput).toInt(),
-+            unlockGapStepMn = numericInputValue(binding.unlockGapStepInput).toInt(),
-+            unlockGapMaxMn = numericInputValue(binding.unlockGapMaxInput).toInt()
++            cooldownMn = numericInputValue(binding.unlockGapStartInput).toInt(),
++            entryWaitStepSecs = numericInputValue(binding.unlockGapStepInput).toInt(),
++            entryWaitMaxSecs = (numericInputValue(binding.unlockGapMaxInput) * 60L)
++                .coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
++            unlockWaitModel = UnlockWaitSettings.CURRENT_MODEL
          )
      }
  
-@@ -434,6 +475,24 @@ internal class WarningConfigFormController(
+@@ -434,6 +650,25 @@ internal class WarningConfigFormController(
                  binding.focusGoalMinutesSlider,
                  binding.focusGoalMinutesInput,
                  binding.focusGoalMinutesInputLayout
@@ -1006,17 +1619,26 @@ index e31563b1..9ece1d53 100644
 +                binding.unlockGapStepSlider,
 +                binding.unlockGapStepInput,
 +                binding.unlockGapStepInputLayout,
-+                MAX_UNLOCK_GAP_MINUTES
++                MAX_UNLOCK_GAP_MINUTES * 60L
 +            ),
 +            NumericInput(
 +                binding.unlockGapMaxSlider,
 +                binding.unlockGapMaxInput,
 +                binding.unlockGapMaxInputLayout,
-+                MAX_UNLOCK_GAP_MINUTES
++                // Older settings convert to the wait before Proceed plus the old longest gap
++                MAX_UNLOCK_GAP_MINUTES + 60L
              )
          )
      }
-@@ -657,6 +716,18 @@ internal class WarningConfigFormController(
+@@ -585,6 +820,7 @@ internal class WarningConfigFormController(
+                 updateProceedWindowInput(
+                     binding.proceedWindowSlider.value.toLong()
+                 )
++                scheduleTimelineRefresh()
+                 true
+             }
+             show()
+@@ -657,6 +893,18 @@ internal class WarningConfigFormController(
          setNumericInputValue(binding.focusGoalMinutesInput, value)
      }
  
@@ -1035,16 +1657,211 @@ index e31563b1..9ece1d53 100644
      private fun unitOptions(): List<String> {
          return listOf(
              fragment.getString(R.string.unit_minutes),
-@@ -688,6 +759,7 @@ internal class WarningConfigFormController(
+@@ -688,6 +936,11 @@ internal class WarningConfigFormController(
          const val MAX_MATH_LEVEL = 10
          const val MIN_FOCUS_MINUTES = 15
          const val MAX_FOCUS_MINUTES = 24 * 60
 +        const val MAX_UNLOCK_GAP_MINUTES = 24 * 60L
++        const val TIMELINE_DEBOUNCE_MS = 150L
++        const val TIMELINE_LAPS = 8
++        const val ON_EACH_OPEN_SESSION_MS = 5 * 60_000L
++        const val DAY_MS = 24 * 60 * 60_000L
      }
  }
  
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFragment.kt
+index e75951f7..0e5b562d 100755
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/shared/WarningConfigFragment.kt
+@@ -12,6 +12,7 @@ import com.journeyapps.barcodescanner.ScanContract
+ import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.launch
+ import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
++import neth.iecal.curbox.data.models.UnlockGapSchedule
+ import neth.iecal.curbox.databinding.FragmentWarningConfigBinding
+ import neth.iecal.curbox.utils.DataStoreManager
+ 
+@@ -92,6 +93,20 @@ class WarningConfigFragment : Fragment() {
+             val conditions = DataStoreManager(requireContext()).settings.first().externalUnlockConditions
+                 .filter { ExternalUnlockProviders.isAvailable(requireContext(), it) }
+             formController.bindExternalConditions(conditions)
++            val now = System.currentTimeMillis()
++            val dayEnd = UnlockGapSchedule.nextDayEndAfter(
++                now,
++                DataStoreManager(requireContext()).settings.first().unlockGapConfig
++            )
++            val usageLimitMinutes = arguments?.getLong(ARG_USAGE_LIMIT_MINUTES, 0L) ?: 0L
++            formController.setTimelineContext(
++                usageLimitMs = usageLimitMinutes.coerceIn(0L, Long.MAX_VALUE / 60_000L) * 60_000L,
++                dayEndLabel = if (supportsOnEachOpen && dayEnd != Long.MAX_VALUE) {
++                    android.text.format.DateFormat.getTimeFormat(requireContext()).format(java.util.Date(dayEnd))
++                } else {
++                    null
++                }
++            )
+         }
+         qrController.bind(config.qrKeys)
+         nfcController.bind(config.nfcKeys)
+@@ -139,6 +154,7 @@ class WarningConfigFragment : Fragment() {
+         const val ARG_REQUEST_KEY = "arg_request_key"
+         const val ARG_IS_NEW = "arg_is_new"
+         const val ARG_SUPPORTS_ON_EACH_OPEN = "arg_supports_on_each_open"
++        const val ARG_USAGE_LIMIT_MINUTES = "arg_usage_limit_minutes"
+         const val RESULT_KEY = "request_key_warning_config"
+         const val RESULT_CONFIG = "result_config"
+ 
+@@ -146,7 +162,8 @@ class WarningConfigFragment : Fragment() {
+             config: AppBlockerWarningScreenConfig,
+             requestKey: String = RESULT_KEY,
+             isNew: Boolean = false,
+-            supportsOnEachOpen: Boolean = false
++            supportsOnEachOpen: Boolean = false,
++            usageLimitMinutes: Long = 0L
+         ): WarningConfigFragment {
+             return WarningConfigFragment().apply {
+                 arguments = Bundle().apply {
+@@ -154,6 +171,7 @@ class WarningConfigFragment : Fragment() {
+                     putString(ARG_REQUEST_KEY, requestKey)
+                     putBoolean(ARG_IS_NEW, isNew)
+                     putBoolean(ARG_SUPPORTS_ON_EACH_OPEN, supportsOnEachOpen)
++                    putLong(ARG_USAGE_LIMIT_MINUTES, usageLimitMinutes)
+                 }
+             }
+         }
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/views/UnlockTimelineView.kt b/app/src/main/java/neth/iecal/curbox/ui/views/UnlockTimelineView.kt
+new file mode 100644
+index 00000000..bc3db17b
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/ui/views/UnlockTimelineView.kt
+@@ -0,0 +1,126 @@
++package neth.iecal.curbox.ui.views
++
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Paint
++import android.graphics.RectF
++import android.util.AttributeSet
++import android.view.View
++import com.google.android.material.color.MaterialColors
++import neth.iecal.curbox.data.models.UnlockLap
++import neth.iecal.curbox.data.models.UnlockWaitPhase
++
++/**
++ * Draws simulated unlocks as one row each: the cooldown or unlock limit hold, the wait before
++ * Proceed, then the unlock session. Rows share one time scale so growing waits stand out.
++ */
++class UnlockTimelineView @JvmOverloads constructor(
++    context: Context,
++    attrs: AttributeSet? = null,
++    defStyleAttr: Int = 0
++) : View(context, attrs, defStyleAttr) {
++
++    private var laps: List<UnlockLap> = emptyList()
++    private var freeUseMs: Long = 0L
++
++    private val density = resources.displayMetrics.density
++    private val rowHeight = 12f * density
++    private val rowGap = 6f * density
++    private val labelWidth = 28f * density
++    private val corner = 3f * density
++    private val rect = RectF()
++
++    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        textSize = 11f * resources.displayMetrics.scaledDensity
++    }
++    private val freePaint = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val cooldownPaint = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val limitPaint = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val hatchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 1.5f * density }
++    private val entryPaint = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val sessionPaint = Paint(Paint.ANTI_ALIAS_FLAG)
++
++    init {
++        labelPaint.color = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface)
++        freePaint.color = FREE_COLOR
++        cooldownPaint.color = COOLDOWN_COLOR
++        limitPaint.color = LIMIT_COLOR
++        hatchPaint.color = 0x99FFFFFF.toInt()
++        entryPaint.color = ENTRY_COLOR
++        sessionPaint.color = SESSION_COLOR
++    }
++
++    /** [freeUseMs] is drawn before the first unlock: free use until the usage limit runs out. */
++    fun setLaps(laps: List<UnlockLap>, freeUseMs: Long) {
++        this.laps = laps
++        this.freeUseMs = freeUseMs.coerceAtLeast(0L)
++        requestLayout()
++        invalidate()
++    }
++
++    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        val rows = laps.size.coerceAtLeast(1)
++        val height = (rows * rowHeight + (rows - 1) * rowGap + paddingTop + paddingBottom).toInt()
++        setMeasuredDimension(
++            resolveSize(suggestedMinimumWidth, widthMeasureSpec),
++            resolveSize(height, heightMeasureSpec)
++        )
++    }
++
++    override fun onDraw(canvas: Canvas) {
++        super.onDraw(canvas)
++        if (laps.isEmpty()) return
++        val left = paddingLeft + labelWidth
++        val width = (this.width - paddingRight - left).coerceAtLeast(1f)
++        val longest = laps.maxOf { lapLength(it) }.coerceAtLeast(1L)
++        val scale = width / longest
++        var top = paddingTop.toFloat()
++        laps.forEachIndexed { index, lap ->
++            val baseline = top + rowHeight - (rowHeight - labelPaint.textSize) / 2f - 1f
++            canvas.drawText("#${lap.number}", paddingLeft.toFloat(), baseline, labelPaint)
++            var x = left
++            if (index == 0 && freeUseMs > 0L) x = segment(canvas, x, top, freeUseMs * scale, freePaint)
++            if (lap.holdMs > 0L) {
++                val paint = if (lap.holdPhase == UnlockWaitPhase.UNLOCK_LIMIT) limitPaint else cooldownPaint
++                val start = x
++                x = segment(canvas, x, top, lap.holdMs * scale, paint)
++                if (lap.holdPhase == UnlockWaitPhase.UNLOCK_LIMIT) hatch(canvas, start, top, x)
++            }
++            x = segment(canvas, x, top, lap.entryWaitMs * scale, entryPaint)
++            segment(canvas, x, top, lap.sessionMs * scale, sessionPaint)
++            top += rowHeight + rowGap
++        }
++    }
++
++    private fun lapLength(lap: UnlockLap): Long =
++        lap.holdMs + lap.entryWaitMs + lap.sessionMs + if (lap.number == 1) freeUseMs else 0L
++
++    private fun segment(canvas: Canvas, x: Float, top: Float, length: Float, paint: Paint): Float {
++        if (length <= 0f) return x
++        // Keep short waits visible next to long sessions
++        val drawn = length.coerceAtLeast(2f * density)
++        rect.set(x, top, x + drawn, top + rowHeight)
++        canvas.drawRoundRect(rect, corner, corner, paint)
++        return x + drawn
++    }
++
++    private fun hatch(canvas: Canvas, start: Float, top: Float, end: Float) {
++        val step = 6f * density
++        var x = start
++        canvas.save()
++        canvas.clipRect(start, top, end, top + rowHeight)
++        while (x < end + rowHeight) {
++            canvas.drawLine(x, top + rowHeight, x + rowHeight, top, hatchPaint)
++            x += step
++        }
++        canvas.restore()
++    }
++
++    companion object {
++        const val FREE_COLOR = 0xFF9E9E9E.toInt()
++        const val LIMIT_COLOR = 0xFFE53935.toInt()
++        const val COOLDOWN_COLOR = 0xFF5C6BC0.toInt()
++        const val ENTRY_COLOR = 0xFFF9A825.toInt()
++        const val SESSION_COLOR = 0xFF43A047.toInt()
++    }
++}
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt b/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
-index e55074c9..8013e719 100644
+index ef7e11ee..b7aad886 100644
 --- a/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
 @@ -11,6 +11,7 @@ import androidx.datastore.core.MultiProcessDataStoreFactory
@@ -1141,7 +1958,7 @@ index e55074c9..8013e719 100644
                      produceFile = { File(context.applicationContext.filesDir, "datastore/settings.json") }
                  ).also { INSTANCE = it }
              }
-@@ -309,6 +366,7 @@ class DataStoreManager(private val context: Context) {
+@@ -316,6 +373,7 @@ class DataStoreManager(private val context: Context) {
                  nextWebsiteRecheckTime = current.nextWebsiteRecheckTime,
                  externalUnlockConditions = current.externalUnlockConditions,
                  settingsChangeDelayConfig2 = delayConfig,
@@ -1149,7 +1966,7 @@ index e55074c9..8013e719 100644
              )
  
              for (field in GatedSettingsField.values()) {
-@@ -479,6 +537,18 @@ class DataStoreManager(private val context: Context) {
+@@ -492,6 +550,18 @@ class DataStoreManager(private val context: Context) {
          settingsDataStore.updateData { it.copy(urgeSurfConfig = config) }
      }
  
@@ -1168,7 +1985,7 @@ index e55074c9..8013e719 100644
      suspend fun updateUiHiderConfig(transform: (neth.iecal.curbox.data.models.UiHiderConfig) -> neth.iecal.curbox.data.models.UiHiderConfig) {
          updateGated(GatedSettingsField.UI_HIDER) { transform(it.uiHiderConfig.normalized()) }
      }
-@@ -807,6 +877,21 @@ class DataStoreManager(private val context: Context) {
+@@ -820,6 +890,21 @@ class DataStoreManager(private val context: Context) {
                          requireTamperProtectionOff = prefs.requireTamperProtectionOff
                      ))
                  }
@@ -1190,7 +2007,7 @@ index e55074c9..8013e719 100644
              }
          }.getOrNull()
      }
-@@ -835,6 +920,8 @@ class DataStoreManager(private val context: Context) {
+@@ -848,6 +933,8 @@ class DataStoreManager(private val context: Context) {
                      requireTamperProtectionOff =
                          settings.settingsChangeDelayConfig2.requireTamperProtectionOff,
                  )
@@ -1200,10 +2017,17 @@ index e55074c9..8013e719 100644
              gson.toJson(value)
          }.getOrNull()
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-index 9917d6df..ce0ae86c 100755
+index 97e995d3..6bf8a81f 100755
 --- a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-@@ -19,6 +19,7 @@ import neth.iecal.curbox.data.models.ScheduledNotificationsConfig
+@@ -1,5 +1,6 @@
+ package neth.iecal.curbox.utils
+ 
++import neth.iecal.curbox.data.models.UnlockWaitSettings
+ import com.google.gson.Gson
+ import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
+ import neth.iecal.curbox.data.models.AppBlockingType
+@@ -19,6 +20,7 @@ import neth.iecal.curbox.data.models.ScheduledNotificationsConfig
  import neth.iecal.curbox.data.models.SipStretchConfig
  import neth.iecal.curbox.data.models.TimeInterval
  import neth.iecal.curbox.data.models.UiHiderConfig
@@ -1211,7 +2035,7 @@ index 9917d6df..ce0ae86c 100755
  import neth.iecal.curbox.data.models.upgradeLegacyConfig
  import neth.iecal.curbox.hardcoded.allScripts
  
-@@ -68,12 +69,30 @@ object RestrictionComparator {
+@@ -68,12 +70,30 @@ object RestrictionComparator {
                      !current.isWebsiteUsageTrackingEnabled || proposed.isWebsiteUsageTrackingEnabled
                  GatedSettingsField.CHANGE_DELAY ->
                      changeDelay(current.settingsChangeDelayConfig2, proposed.settingsChangeDelayConfig2)
@@ -1242,23 +2066,25 @@ index 9917d6df..ce0ae86c 100755
      fun changeDelay(old: SettingsChangeDelayConfig, new: SettingsChangeDelayConfig): Boolean {
          // Off or set to no wait means the timer holds nothing, so any change to it passes
          val timeOk = !old.isEnabled || old.delayMinutes <= 0 ||
-@@ -354,6 +373,15 @@ object RestrictionComparator {
+@@ -420,6 +440,17 @@ object RestrictionComparator {
          val dialogHiddenOk = !o.isWarningDialogHidden || n.isWarningDialogHidden
          val proceedDelayOk = n.proceedDelayInSecs >= o.proceedDelayInSecs
          val vibrateOk = !o.vibrateAndIncBrightness || n.vibrateAndIncBrightness
 +        val restartWaitOk = !o.restartWaitWhenScreenOff || n.restartWaitWhenScreenOff
++        val oldWait = UnlockWaitSettings.of(o)
++        val newWait = UnlockWaitSettings.of(n)
 +        val unlockGapOk = when {
-+            o.isUnlockGapEnabled && !n.isUnlockGapEnabled -> false
-+            o.isUnlockGapEnabled && n.isUnlockGapEnabled ->
-+                n.unlockGapStartMn >= o.unlockGapStartMn &&
-+                    n.unlockGapStepMn >= o.unlockGapStepMn &&
-+                    n.unlockGapMaxMn >= o.unlockGapMaxMn
++            oldWait.enabled && !newWait.enabled -> false
++            oldWait.enabled && newWait.enabled ->
++                newWait.cooldownMn >= oldWait.cooldownMn &&
++                    newWait.entryStepSecs >= oldWait.entryStepSecs &&
++                    newWait.entryMaxSecs >= oldWait.entryMaxSecs
 +            else -> true
 +        }
          val proceedLimitOk = when {
              o.proceedLimitEnabled && !n.proceedLimitEnabled -> false
              o.proceedLimitEnabled && n.proceedLimitEnabled ->
-@@ -393,7 +421,7 @@ object RestrictionComparator {
+@@ -459,7 +490,7 @@ object RestrictionComparator {
  
          return onEachOpenOk && cooldownOk && dynamicIntervalOk &&
              proceedDisabledOk && dialogHiddenOk &&
@@ -1268,7 +2094,7 @@ index 9917d6df..ce0ae86c 100755
              focusGoalOk && intentMinLengthOk
      }
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/SettingsBackupCodec.kt b/app/src/main/java/neth/iecal/curbox/utils/SettingsBackupCodec.kt
-index 66e2d135..8bae3f32 100644
+index 66e2d135..97e0319b 100644
 --- a/app/src/main/java/neth/iecal/curbox/utils/SettingsBackupCodec.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/SettingsBackupCodec.kt
 @@ -10,6 +10,7 @@ import neth.iecal.curbox.data.models.PomodoroState
@@ -1279,15 +2105,16 @@ index 66e2d135..8bae3f32 100644
  import neth.iecal.curbox.data.models.upgradeLegacyAppGroupConfigs
  import neth.iecal.curbox.data.models.upgradeLegacyKeywordGroupConfigs
  import neth.iecal.curbox.data.models.upgradeLegacyConfig
-@@ -140,6 +141,7 @@ object SettingsBackupCodec {
+@@ -140,6 +141,8 @@ object SettingsBackupCodec {
              require(config.allowedProceeds >= 0 && config.proceedsTimeWindowMn in 1..Long.MAX_VALUE / 60_000L)
              require(config.qrKeys.values.all { it == -1L || it > 0L })
              require(config.nfcKeys.values.all { it == -1L || it > 0L })
 +            require(config.unlockGapStartMn >= 0 && config.unlockGapStepMn >= 0 && config.unlockGapMaxMn >= 0)
++            require(config.cooldownMn >= 0 && config.entryWaitStepSecs >= 0 && config.entryWaitMaxSecs >= 0)
          }
          settings.blockedAppGroups.forEach {
              requireNotNull(it.blockingType)
-@@ -166,6 +168,10 @@ object SettingsBackupCodec {
+@@ -166,6 +169,10 @@ object SettingsBackupCodec {
          settings.grayscaleGroups.forEach { schedule(it.timeConfig) }
          requireNotNull(settings.antiUninstallConfig2.mode)
          require(settings.settingsChangeDelayConfig2.delayMinutes in 0..SettingsChangeDelayConfig.MAX_DELAY_MINUTES)
@@ -1604,10 +2431,124 @@ index 00000000..4ec94078
 +    </LinearLayout>
 +</androidx.core.widget.NestedScrollView>
 diff --git a/app/src/main/res/layout/fragment_warning_config.xml b/app/src/main/res/layout/fragment_warning_config.xml
-index 55cb2280..12c766fc 100755
+index 55cb2280..5d8a1533 100755
 --- a/app/src/main/res/layout/fragment_warning_config.xml
 +++ b/app/src/main/res/layout/fragment_warning_config.xml
-@@ -700,6 +700,106 @@
+@@ -1,13 +1,96 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:app="http://schemas.android.com/apk/res-auto"
+     xmlns:tools="http://schemas.android.com/tools"
+-    android:id="@+id/main_content_container"
+     android:layout_width="match_parent"
+     android:layout_height="match_parent"
++    android:background="?android:attr/colorBackground"
+     android:clickable="true"
+     android:focusable="true"
+-    android:background="?android:attr/colorBackground">
++    android:orientation="vertical">
++
++    <!-- Pinned above the form: how the unlock waits play out with the current values -->
++    <com.google.android.material.card.MaterialCardView
++        android:id="@+id/timeline_card"
++        style="@style/Widget.Material3.CardView.Filled"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_marginHorizontal="12dp"
++        android:layout_marginTop="32dp"
++        android:layout_marginBottom="4dp"
++        android:visibility="gone">
++
++        <LinearLayout
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:orientation="vertical"
++            android:padding="12dp">
++
++            <LinearLayout
++                android:id="@+id/timeline_header"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:background="?attr/selectableItemBackground"
++                android:gravity="center_vertical"
++                android:orientation="horizontal">
++
++                <TextView
++                    style="@style/TextAppearance.Material3.TitleSmall"
++                    android:layout_width="0dp"
++                    android:layout_height="wrap_content"
++                    android:layout_weight="1"
++                    android:text="@string/timeline_title" />
++
++                <ImageView
++                    android:id="@+id/timeline_arrow"
++                    android:layout_width="24dp"
++                    android:layout_height="24dp"
++                    android:contentDescription="@string/timeline_title"
++                    android:rotation="90"
++                    android:src="@drawable/baseline_arrow_forward_ios_24" />
++            </LinearLayout>
++
++            <!-- Height capped in code, so the form below always keeps most of the screen -->
++            <ScrollView
++                android:id="@+id/timeline_scroll"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content">
++
++            <LinearLayout
++                android:id="@+id/timeline_content"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:orientation="vertical">
++
++                <neth.iecal.curbox.ui.views.UnlockTimelineView
++                    android:id="@+id/unlock_timeline"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="8dp" />
++
++                <TextView
++                    android:id="@+id/timeline_legend"
++                    style="@style/TextAppearance.Material3.LabelSmall"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="6dp" />
++
++                <TextView
++                    android:id="@+id/timeline_summary"
++                    style="@style/TextAppearance.Material3.BodySmall"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="6dp" />
++            </LinearLayout>
++            </ScrollView>
++        </LinearLayout>
++    </com.google.android.material.card.MaterialCardView>
++
++    <ScrollView
++        android:id="@+id/main_content_container"
++        android:layout_width="match_parent"
++        android:layout_height="0dp"
++        android:layout_weight="1">
+ 
+     <LinearLayout
+         android:layout_width="match_parent"
+@@ -630,6 +713,13 @@
+                         android:orientation="vertical"
+                         android:visibility="gone">
+ 
++                        <TextView
++                            style="@style/TextAppearance.Material3.BodySmall"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:layout_marginBottom="8dp"
++                            android:text="@string/warning_limit_hint" />
++
+                         <com.google.android.material.textfield.TextInputLayout
+                             android:id="@+id/allowed_proceeds_input_layout"
+                             style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+@@ -700,6 +790,106 @@
                              android:valueTo="60.0" />
                      </LinearLayout>
  
@@ -1657,7 +2598,7 @@ index 55cb2280..12c766fc 100755
 +                            android:layout_height="wrap_content"
 +                            android:stepSize="1.0"
 +                            android:value="1.0"
-+                            android:valueFrom="1.0"
++                            android:valueFrom="0.0"
 +                            android:valueTo="60.0" />
 +
 +                        <com.google.android.material.textfield.TextInputLayout
@@ -1681,9 +2622,9 @@ index 55cb2280..12c766fc 100755
 +                            android:layout_width="match_parent"
 +                            android:layout_height="wrap_content"
 +                            android:stepSize="1.0"
-+                            android:value="1.0"
++                            android:value="60.0"
 +                            android:valueFrom="0.0"
-+                            android:valueTo="30.0" />
++                            android:valueTo="300.0" />
 +
 +                        <com.google.android.material.textfield.TextInputLayout
 +                            android:id="@+id/unlock_gap_max_input_layout"
@@ -1714,7 +2655,7 @@ index 55cb2280..12c766fc 100755
                      <com.google.android.material.switchmaterial.SwitchMaterial
                          android:id="@+id/switch_vibrate_brightness"
                          style="@style/TextAppearance.Material3.TitleSmall"
-@@ -707,6 +807,21 @@
+@@ -707,6 +897,21 @@
                          android:layout_height="wrap_content"
                          android:layout_marginTop="8dp"
                          android:text="@string/label_vibrate_brightness" />
@@ -1736,25 +2677,48 @@ index 55cb2280..12c766fc 100755
                  </LinearLayout>
              </LinearLayout>
          </com.google.android.material.card.MaterialCardView>
+@@ -722,3 +927,4 @@
+             android:layout_height="200dp"/>
+     </LinearLayout>
+ </ScrollView>
++</LinearLayout>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index b659e326..c70c09b9 100755
+index 55afbc39..9331147a 100755
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -1116,4 +1116,41 @@
+@@ -1153,4 +1153,59 @@
          <item quantity="one">%d notification waited for this time.</item>
          <item quantity="other">%d notifications waited for this time.</item>
      </plurals>
 +    <!-- Unlock gap and emergency unlock -->
-+    <string name="label_unlock_gap">Wait longer after each unlock</string>
-+    <string name="label_unlock_gap_desc">After an unlock ends, you must wait before you can unlock again. The wait grows with each unlock and starts over when your day ends. Example: 1, 2, 3 minutes and so on.</string>
-+    <string name="label_unlock_gap_start">First wait in minutes</string>
-+    <string name="label_unlock_gap_step">Add this many minutes each time</string>
-+    <string name="label_unlock_gap_max">Longest wait in minutes</string>
-+    <string name="warning_unlock_gap_wait">You just had an unlock. You can unlock again in %1$d:%2$02d.</string>
-+    <plurals name="warning_unlock_gap_next">
-+        <item quantity="one">After this unlock, the next one waits %1$d minute.</item>
-+        <item quantity="other">After this unlock, the next one waits %1$d minutes.</item>
-+    </plurals>
++    <string name="label_unlock_gap">Cooldown and growing wait</string>
++    <string name="label_unlock_gap_desc">One wait to get back in. After an unlock ends, the cooldown runs. Then the wait before Proceed, which grows after each unlock. Both start over when your day ends. The timeline at the top shows how it plays out.</string>
++    <string name="label_unlock_gap_start">Cooldown timer (for attempts), in minutes</string>
++    <string name="label_unlock_gap_step">Add to the wait before Proceed after each unlock, in seconds</string>
++    <string name="label_unlock_gap_max">Longest wait before Proceed, in minutes</string>
++    <string name="warning_unlock_phase_cooldown">Cooldown timer (for attempts): %1$s</string>
++    <string name="warning_unlock_phase_limit">Unlock limit (%1$d per %2$s) reached: %3$s</string>
++    <string name="warning_unlock_then_wait">Then %1$s before Proceed. You can get in at %2$s.</string>
++    <string name="warning_unlock_entry_wait">Wait %1$s before Proceed. You can get in at %2$s.</string>
++    <string name="warning_unlock_next">Next time: %1$s cooldown after this unlock ends, then %2$s before Proceed.</string>
++    <string name="warning_unlock_next_no_cooldown">Next time: %1$s before Proceed.</string>
++    <string name="timeline_title">Unlock timeline</string>
++    <string name="timeline_legend_free">Free use</string>
++    <string name="timeline_legend_cooldown">Cooldown</string>
++    <string name="timeline_legend_limit">Unlock limit</string>
++    <string name="timeline_legend_entry">Wait before Proceed</string>
++    <string name="timeline_legend_session">Unlocked</string>
++    <string name="timeline_lap_first">#%1$d: wait %2$s, in at +%3$s for %4$s</string>
++    <string name="timeline_lap_hold">#%1$d: %2$s %3$s, then wait %4$s, in at +%5$s for %6$s</string>
++    <string name="timeline_word_cooldown">cooldown</string>
++    <string name="timeline_word_limit">unlock limit</string>
++    <string name="timeline_longest">(longest wait)</string>
++    <string name="timeline_free_use">Free use for %1$s before the first warning (usage limit).</string>
++    <string name="timeline_on_each_open">Each unlock lasts until you leave the app; shown as %1$s.</string>
++    <string name="timeline_day_end">Waits start over at your day end, next at %1$s.</string>
++    <string name="timeline_never">This block never unlocks.</string>
++    <string name="timeline_more">Later unlocks repeat the longest wait.</string>
++    <string name="warning_limit_hint">Counted in the wait shown on the warning screen.</string>
 +    <plurals name="warning_emergency_unlock_button">
 +        <item quantity="one">Emergency unlock (%1$d left today)</item>
 +        <item quantity="other">Emergency unlock (%1$d left today)</item>
@@ -1766,7 +2730,7 @@ index b659e326..c70c09b9 100755
 +    <string name="change_delay_field_emergency_unlock">Emergency unlock</string>
 +    <string name="unlock_gap_title">Unlock waits</string>
 +    <string name="unlock_gap_card_subtitle">When your day ends and your emergency password</string>
-+    <string name="unlock_gap_help_popup">App groups can make you wait longer after each unlock. Here you pick when your day ends, so the waits start small again. You can also set an emergency password that unlocks right away.</string>
++    <string name="unlock_gap_help_popup">App groups can add a cooldown after each unlock and a wait before Proceed that grows with each unlock. Here you pick when your day ends, so the waits start small again. You can also set an emergency password that unlocks right away.</string>
 +    <string name="unlock_gap_day_end_title">When your day ends</string>
 +    <string name="unlock_gap_day_end_desc">The waits start over at this time. A late time like 3:00 counts as the same night. Example: Friday at 4:00 means Saturday at 4:00 in the morning.</string>
 +    <string name="unlock_gap_day_end_row">%1$s night ends at %2$s</string>
@@ -1782,6 +2746,173 @@ index b659e326..c70c09b9 100755
 +    <string name="label_restart_wait_screen_off">Restart the wait if the screen turns off</string>
 +    <string name="summary_restart_wait_screen_off">Keeps the screen on while you wait. Turning the screen off or leaving starts the wait over.</string>
  </resources>
+diff --git a/app/src/test/java/neth/iecal/curbox/data/models/UnlockWaitPlanTest.kt b/app/src/test/java/neth/iecal/curbox/data/models/UnlockWaitPlanTest.kt
+new file mode 100644
+index 00000000..6279a1d8
+--- /dev/null
++++ b/app/src/test/java/neth/iecal/curbox/data/models/UnlockWaitPlanTest.kt
+@@ -0,0 +1,161 @@
++package neth.iecal.curbox.data.models
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class UnlockWaitPlanTest {
++    private val wait = UnlockWaitSettings(
++        enabled = true,
++        entryBaseSecs = 30,
++        cooldownMn = 4,
++        entryStepSecs = 60,
++        entryMaxSecs = 180
++    )
++
++    @Test
++    fun entryWaitGrowsAfterEachUnlockUpToTheCap() {
++        assertEquals(30, UnlockWaitPlan.entryWaitSecs(wait, 0))
++        assertEquals(90, UnlockWaitPlan.entryWaitSecs(wait, 1))
++        assertEquals(150, UnlockWaitPlan.entryWaitSecs(wait, 2))
++        assertEquals(180, UnlockWaitPlan.entryWaitSecs(wait, 3))
++        assertEquals(180, UnlockWaitPlan.entryWaitSecs(wait, 50))
++    }
++
++    @Test
++    fun capBelowTheBaseKeepsTheBase() {
++        assertEquals(30, UnlockWaitPlan.entryWaitSecs(wait.copy(entryMaxSecs = 10), 5))
++    }
++
++    @Test
++    fun switchedOffMeansOnlyTheBaseWaitAndNoCooldown() {
++        val off = wait.copy(enabled = false)
++        assertEquals(30, UnlockWaitPlan.entryWaitSecs(off, 7))
++        assertEquals(0L, UnlockWaitPlan.cooldownEndsAt(off, 1_000L, Long.MAX_VALUE))
++    }
++
++    @Test
++    fun cooldownCountsFromTheUnlockEndAndStopsAtTheDayEnd() {
++        assertEquals(1_000L + 240_000L, UnlockWaitPlan.cooldownEndsAt(wait, 1_000L, Long.MAX_VALUE))
++        assertEquals(100_000L, UnlockWaitPlan.cooldownEndsAt(wait, 1_000L, 100_000L))
++        assertEquals(0L, UnlockWaitPlan.cooldownEndsAt(wait.copy(cooldownMn = 0), 1_000L, Long.MAX_VALUE))
++    }
++
++    @Test
++    fun unlockLimitFreesASlotWhenEnoughUnlocksLeaveTheWindow() {
++        val hour = 3_600_000L
++        val history = listOf(0L, 10L * 60_000, 20L * 60_000)
++        // 3 unlocks used of 3 per hour: the first leaves the window at 1:00
++        assertEquals(hour, UnlockWaitPlan.unlockLimitFreeAt(history, 3, hour, 30L * 60_000))
++        // 2 per hour: the second most recent unlock has to leave, at 1:10
++        assertEquals(hour + 10L * 60_000, UnlockWaitPlan.unlockLimitFreeAt(history, 2, hour, 30L * 60_000))
++        assertEquals(0L, UnlockWaitPlan.unlockLimitFreeAt(history, 4, hour, 30L * 60_000))
++        assertEquals(0L, UnlockWaitPlan.unlockLimitFreeAt(history, 3, hour, 2 * hour))
++    }
++
++    @Test
++    fun hugeLimitWindowsDoNotOverflow() {
++        val freeAt = UnlockWaitPlan.unlockLimitFreeAt(listOf(1_000L), 1, Long.MAX_VALUE / 2, 2_000L)
++        assertEquals(Long.MAX_VALUE / 2 + 1_000L, freeAt)
++        assertEquals(Long.MAX_VALUE, UnlockWaitPlan.unlockLimitFreeAt(listOf(Long.MAX_VALUE / 2 + 10), 1, Long.MAX_VALUE / 2 + 10, Long.MAX_VALUE / 2 + 20))
++    }
++
++    @Test
++    fun waitsFormatAsMinutesOrHours() {
++        assertEquals("0:30", UnlockWaitPlan.formatWait(30))
++        assertEquals("2:05", UnlockWaitPlan.formatWait(125))
++        assertEquals("1:00:00", UnlockWaitPlan.formatWait(3600))
++    }
++
++    @Test
++    fun statusNamesTheLongerHoldAndAddsTheWaitOnTop() {
++        val cooldownWins = UnlockWaitPlan.status(now = 0L, cooldownEndsAt = 60_000L, unlockLimitFreeAt = 30_000L, entryWaitSecs = 90)
++        assertEquals(UnlockWaitPhase.COOLDOWN, cooldownWins.phase)
++        assertEquals(60_000L + 90_000L, cooldownWins.readyAt)
++
++        val limitWins = UnlockWaitPlan.status(now = 0L, cooldownEndsAt = 60_000L, unlockLimitFreeAt = 600_000L, entryWaitSecs = 90)
++        assertEquals(UnlockWaitPhase.UNLOCK_LIMIT, limitWins.phase)
++        assertEquals(600_000L, limitWins.gateEndsAt)
++
++        val noHold = UnlockWaitPlan.status(now = 5_000L, cooldownEndsAt = 0L, unlockLimitFreeAt = 0L, entryWaitSecs = 30)
++        assertEquals(UnlockWaitPhase.ENTRY_WAIT, noHold.phase)
++        assertEquals(35_000L, noHold.readyAt)
++    }
++
++    @Test
++    fun simulateRunsEntrySessionCooldownLaps() {
++        val laps = UnlockWaitPlan.simulate(wait, sessionMs = 6 * 60_000L, allowedUnlocks = 0, limitWindowMs = 0L, laps = 3)
++        assertEquals(3, laps.size)
++        // Lap 1: no cooldown, 30 s wait, 6 min session
++        assertNull(laps[0].holdPhase)
++        assertEquals(30_000L, laps[0].unlockAt)
++        assertEquals(30_000L + 360_000L, laps[0].sessionEndsAt)
++        // Lap 2: 4 min cooldown, then 90 s
++        assertEquals(UnlockWaitPhase.COOLDOWN, laps[1].holdPhase)
++        assertEquals(240_000L, laps[1].holdMs)
++        assertEquals(90_000L, laps[1].entryWaitMs)
++        assertEquals(laps[0].sessionEndsAt + 240_000L + 90_000L, laps[1].unlockAt)
++        assertFalse(laps[1].atCap)
++        assertEquals(150_000L, laps[2].entryWaitMs)
++    }
++
++    @Test
++    fun simulateShowsTheUnlockLimitTakingOver() {
++        val hour = 3_600_000L
++        val laps = UnlockWaitPlan.simulate(
++            wait.copy(cooldownMn = 0, entryStepSecs = 0),
++            sessionMs = 60_000L,
++            allowedUnlocks = 2,
++            limitWindowMs = hour,
++            laps = 3
++        )
++        assertEquals(UnlockWaitPhase.UNLOCK_LIMIT, laps[2].holdPhase)
++        // The third unlock waits for the first to leave the hour, then the 30 s wait
++        assertEquals(laps[0].unlockAt + hour + 30_000L, laps[2].unlockAt)
++    }
++
++    @Test
++    fun simulateStopsAtTheDayEndAndMarksTheCap() {
++        val laps = UnlockWaitPlan.simulate(wait, sessionMs = 60_000L, allowedUnlocks = 0, limitWindowMs = 0L, laps = 20, dayLengthMs = 3_600_000L)
++        assertTrue(laps.size in 2..19)
++        assertTrue(laps.last().atCap)
++        assertTrue(laps.all { it.unlockAt < 3_600_000L })
++    }
++
++    @Test
++    fun oldSettingsConvertWithoutShorterWaits() {
++        val old = AppBlockerWarningScreenConfig(
++            proceedDelayInSecs = 30,
++            isUnlockGapEnabled = true,
++            unlockGapStartMn = 1,
++            unlockGapStepMn = 1,
++            unlockGapMaxMn = 10
++        )
++        val converted = UnlockWaitSettings.of(old)
++        assertEquals(1, converted.cooldownMn)
++        assertEquals(60, converted.entryStepSecs)
++        assertEquals(30 + 600, converted.entryMaxSecs)
++        // Old: gap of start + step * (n - 1) minutes, capped at max, then the 30 s wait
++        for (unlocks in 1..15) {
++            val oldGapMn = minOf(1 + (unlocks - 1), 10)
++            val oldTotalSecs = oldGapMn * 60 + 30
++            val newTotalSecs = converted.cooldownMn * 60 + UnlockWaitPlan.entryWaitSecs(converted, unlocks)
++            assertTrue("unlock $unlocks: $newTotalSecs < $oldTotalSecs", newTotalSecs >= oldTotalSecs)
++        }
++    }
++
++    @Test
++    fun currentSettingsAreReadAsSaved() {
++        val config = AppBlockerWarningScreenConfig(
++            proceedDelayInSecs = 15,
++            isUnlockGapEnabled = true,
++            cooldownMn = 2,
++            entryWaitStepSecs = 45,
++            entryWaitMaxSecs = 300,
++            unlockWaitModel = UnlockWaitSettings.CURRENT_MODEL
++        )
++        assertEquals(UnlockWaitSettings(true, 15, 2, 45, 300), UnlockWaitSettings.of(config))
++    }
++}
 -- 
-2.54.0.windows.1
+2.43.0
 
