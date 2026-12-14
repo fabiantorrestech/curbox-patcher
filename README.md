@@ -217,7 +217,8 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
 - **The bug.** Curbox ran UI hider scripts only when an event arrived, and removed the covers on any event from another app. Facebook Lite sends one or two events per launch. So a notification (which sends an event without opening anything) took the covers off and nothing put them back. Curbox also keeps only the newest unprocessed event, so another app's event right after a launch could replace the only one Lite sent.
 - **The fix.** Every window change starts a watch: Curbox reads the active window right away, a few more times over the next 4 seconds, then once a second while an app with scripts is in front. Covers come off when the window in front belongs to another app, not when another app merely sends an event. Behind the notification shade or lock screen, the watch waits up to 2 minutes for the app to come back. It stops when the screen is off or another app is in front.
 - **Scripts.** The once a second runs use the event type `content`, so a script that acts on `window_state` isn't triggered over and over. No settings or stored data.
-- **Checked on an emulator (Android 17, debug build with all eleven patches), not yet on a phone.** A test app that sends almost no events, with a script that covers part of it:
+- **Checked on a phone (Nothing A024, Android 17, release build p19):** 18 Facebook Lite launches (from the home screen, cold, and after Back), each checked after 5, 9 and 14 seconds: the feed and Reels tab were covered in all 54 checks. With the build before it, 13 of 25 launches lost the cover. The Friends and Search screens stayed uncovered.
+- **Checked on an emulator (Android 17, debug build with all eleven patches).** A test app that sends almost no events, with a script that covers part of it:
 
   | | Without the patch | With it |
   | --- | --- | --- |
