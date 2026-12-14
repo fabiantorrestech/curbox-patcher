@@ -1,6 +1,6 @@
 # curbox-patcher
 
-Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with ten extra patches:
+Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with eleven extra patches:
 
 - **Grayscale: Curbox only switches off a grayscale filter it switched on itself.** Filters that you or another app (such as GrayScaler+) turn on are left alone. With no grayscale groups, or all groups disabled, Curbox never changes the grayscale setting.
 - **Firefox: links opened from another app are checked right away.** In stock Curbox, a link opened in Firefox from a text or chat showed its first page unblocked, and the block only came on the first tap inside the page.
@@ -11,6 +11,7 @@ Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid f
 - **Overlaps: see which blocks share apps or websites.** A button at the top right of App Pause and Keyword Blocker lists blocks that block the same apps or sites at the same time, which rules differ, whose warning shows first, the shared hours on a weekly strip, and how to fix it.
 - **Privacy: browsing data stays out of diagnostic logs.** Crash logs and Android log messages keep only the error type and where it happened, not error messages, script output, active intents or the websites you visited.
 - **Memory: frequent blocker restarts no longer crash Curbox.** Android keeps every ended blocker service in memory, so many restarts in a row (for example from automation tools that read the screen, like `uiautomator dump`) ran Curbox out of memory. The blocker process now restarts itself after three of them.
+- **UI hider: covers stay up over apps that send few events.** In stock Curbox, a notification or another app's activity could take a UI hider script's covers off a quiet app such as Facebook Lite, and they stayed off until you touched the screen.
 - **Notification filter: only the apps you allow can notify you.** Notifications from every other app are taken away as they arrive and kept in a list you can read any time (for 7 days), like the filter in Minimalist Phone, but without using it as your launcher. Rules per app and per type of notification, sensible defaults (people, time and money apps), a quiet count notification, reminders at times you pick, and optional filtering of apps an app group is blocking.
 
 Unofficial build, not made by the Curbox developers. Supports Curbox **7 and later**. The patches are made against Curbox 7; the builds for Curbox 6 stay under Releases.
@@ -211,6 +212,22 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
 - **Nothing is lost.** The trackers already save synchronously in `onDestroy`, and Android writes pending preferences to disk before the stop runs. The notification listener (notification filter) runs in the same process but gets no `onDestroy`, so the filter writes its counts and waits up to 2 seconds for list entries before the stop; only the tap actions of already saved entries (kept in memory) are lost. Normal use rarely restarts the service, so most processes never reach three.
 - **Checked on a phone (Pixel 5, debug build):** 20 `uiautomator dump` calls in a row. Stock Curbox 7 kept every ended service (4 contexts grew to 24, still there after a forced GC). With the fix it stayed at 4 to 6, the service came back bound each time, and no crash.
 
+### What the UI hider patch changes
+
+- **The bug.** Curbox ran UI hider scripts only when an event arrived, and removed the covers on any event from another app. Facebook Lite sends one or two events per launch. So a notification (which sends an event without opening anything) took the covers off and nothing put them back. Curbox also keeps only the newest unprocessed event, so another app's event right after a launch could replace the only one Lite sent.
+- **The fix.** Every window change starts a watch: Curbox reads the active window right away, a few more times over the next 4 seconds, then once a second while an app with scripts is in front. Covers come off when the window in front belongs to another app, not when another app merely sends an event. Behind the notification shade or lock screen, the watch waits up to 2 minutes for the app to come back. It stops when the screen is off or another app is in front.
+- **Scripts.** The once a second runs use the event type `content`, so a script that acts on `window_state` isn't triggered over and over. No settings or stored data.
+- **Checked on an emulator (Android 17, debug build with all eleven patches), not yet on a phone.** A test app that sends almost no events, with a script that covers part of it:
+
+  | | Without the patch | With it |
+  | --- | --- | --- |
+  | Covered 6 s after a notification | 0 of 6 | 6 of 6 |
+  | Covered when a notification arrives during launch | 0 of 6 | 6 of 6 |
+  | Covered again after the shade closes | 0 of 5 | 5 of 5 |
+
+  No covers were left over the shade, home screen or PIN lock screen. With the test app open for a minute, the blocker process used 0.09 s of CPU time.
+- **Files:** new `HiderWatch.kt` (timing rules, no Android code, unit tested in `HiderWatchTest.kt`), changes in `UiHider.kt`, one line in `AppBlockerService.kt`.
+
 ### What the notification filter patch changes
 
 - **Where.** Reducers > Scheduled Notifications > **Notification filter**. It is a second mode for Curbox's notification listener: either hold notifications until set times (stock) or filter them into a list. Turning one on turns the other off. It needs notification access, like Scheduled Notifications.
@@ -254,6 +271,7 @@ scripts/refresh-patch.sh ../curbox-android 7 privacy-logs         # privacy
 scripts/refresh-patch.sh ../curbox-android 7 unlock-intent        # unlock intent and gentle prompt groups
 scripts/refresh-patch.sh ../curbox-android 7 notification-filter  # notification filter
 scripts/refresh-patch.sh ../curbox-android 7 view-overlaps        # overlap viewer
+scripts/refresh-patch.sh ../curbox-android 7 ui-hider-watch       # UI hider covers
 ```
 
 `7` is the new Curbox release. Run it once for each patch that failed.
@@ -407,6 +425,7 @@ patches/quick-browser.patch        the quick browser windows patch, from curbox-
 patches/service-leak.patch         the memory fix, from curbox-android branch patch/service-leak
 patches/unlock-gap.patch           the unlock waits patch, from curbox-android branch patch/unlock-gap
 patches/unlock-intent.patch        the unlock intent patch, from curbox-android branch patch/unlock-intent
+patches/ui-hider-watch.patch       the UI hider fix, from curbox-android branch patch/ui-hider-watch
 patches/view-overlaps.patch        the overlap viewer, from curbox-android branch patch/view-overlaps
 scripts/refresh-patch.sh           moves one patch onto a new Curbox release and re-exports it
 doc/adr/                           decision records (why a patch is shaped the way it is)

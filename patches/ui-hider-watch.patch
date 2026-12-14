@@ -1,0 +1,386 @@
+From 940ff71c7531b02abb1ffc50427413fc38bfbbab Mon Sep 17 00:00:00 2001
+From: Curbox Patcher <curbox-patcher@example.invalid>
+Date: Mon, 14 Dec 2026 15:06:55 -0600
+Subject: [PATCH] fix(ui hider): keep covers up over apps that send few events
+
+The UI hider only looked at the screen when an event arrived, and removed
+its covers on any event from another package. Two things broke that for
+quiet apps such as Facebook Lite, which sends one or two events per launch:
+
+- A notification or background app sends an event without coming to the
+  front. The covers came off and stayed off until the next touch.
+- The event channel keeps only the newest event, so another app's event
+  right after a launch could replace the only one the quiet app sent.
+
+Start a watch on every window change instead. It reads the active window
+right away, after 0.2, 0.7, 1.7 and 3.7 seconds, and then once a second
+while an app with scripts is in front (skipped when an event already ran
+them). Covers are removed when the active window belongs to another app.
+Behind the shade or lock screen it waits up to two minutes for the app to
+come back. It stops when the screen is off or another app is in front.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../curbox/blockers/uihider/HiderWatch.kt     |  64 +++++++++++
+ .../iecal/curbox/blockers/uihider/UiHider.kt  | 105 +++++++++++++-----
+ .../curbox/services/AppBlockerService.kt      |   1 +
+ .../curbox/blockers/uihider/HiderWatchTest.kt |  72 ++++++++++++
+ 4 files changed, 212 insertions(+), 30 deletions(-)
+ create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/uihider/HiderWatch.kt
+ create mode 100644 app/src/test/java/neth/iecal/curbox/blockers/uihider/HiderWatchTest.kt
+
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/uihider/HiderWatch.kt b/app/src/main/java/neth/iecal/curbox/blockers/uihider/HiderWatch.kt
+new file mode 100644
+index 00000000..16d9950b
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/blockers/uihider/HiderWatch.kt
+@@ -0,0 +1,64 @@
++package neth.iecal.curbox.blockers.uihider
++
++/** What the active window belongs to, as seen by one UI hider check. */
++internal enum class Front {
++    /** An app with at least one enabled script. */
++    SCRIPTED,
++
++    /** Something that usually closes again and leaves the same app in front: the shade, the lock screen, Curbox itself. */
++    PASSING,
++
++    /** Android returned no window, which happens for a moment while windows change. */
++    UNKNOWN,
++
++    /** Any other app. */
++    OTHER
++}
++
++/**
++ * Decides when the UI hider looks at the screen again, for one watch.
++ *
++ * A watch starts at every window change. Events alone are not enough: some apps (Facebook Lite)
++ * send one or two per launch, and the blocker service keeps only the newest unprocessed event, so
++ * a single event from another app could leave the covers off until the next touch.
++ *
++ * No Android code, so it can be unit tested. Used from one coroutine at a time.
++ */
++internal class HiderWatch {
++
++    private var checks = 0
++    private var unknownInARow = 0
++    private var lastScriptedAt: Long? = null
++
++    /**
++     * Records a check and returns how long to wait before the next one, or null to stop until the
++     * next window change.
++     */
++    fun nextDelay(front: Front, now: Long): Long? {
++        if (front == Front.SCRIPTED) lastScriptedAt = now
++        unknownInARow = if (front == Front.UNKNOWN) unknownInARow + 1 else 0
++
++        if (checks < SETTLE_DELAYS_MS.size) return SETTLE_DELAYS_MS[checks++]
++        return when (front) {
++            Front.SCRIPTED -> STEADY_DELAY_MS
++            Front.PASSING, Front.UNKNOWN -> {
++                val seen = lastScriptedAt
++                if (seen != null && now - seen < PASSING_LIMIT_MS) STEADY_DELAY_MS else null
++            }
++            Front.OTHER -> null
++        }
++    }
++
++    /** True while the checks right after a window change are still running. */
++    val isSettling: Boolean get() = checks < SETTLE_DELAYS_MS.size
++
++    /** One missing window is normal during a transition. Several in a row mean the app is gone. */
++    val isWindowLost: Boolean get() = unknownInARow >= MAX_UNKNOWN_IN_A_ROW
++
++    companion object {
++        val SETTLE_DELAYS_MS = longArrayOf(200L, 500L, 1_000L, 2_000L)
++        const val STEADY_DELAY_MS = 1_000L
++        const val PASSING_LIMIT_MS = 120_000L
++        const val MAX_UNKNOWN_IN_A_ROW = 3
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt b/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
+index 399d4c19..6f1ae169 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
+@@ -7,6 +7,7 @@ import android.content.Context.RECEIVER_EXPORTED
+ import android.content.Intent
+ import android.content.IntentFilter
+ import android.os.Build
++import android.os.PowerManager
+ import android.os.SystemClock
+ import android.util.Log
+ import android.view.accessibility.AccessibilityEvent
+@@ -42,7 +43,7 @@ class UiHider : BaseBlocker() {
+     companion object {
+         const val INTENT_ACTION_REFRESH_UI_HIDER = "neth.iecal.curbox.refresh.uihider"
+         private const val MIN_RUN_INTERVAL_MS = 80L
+-        private val SETTLE_RETRY_DELAYS_MS = longArrayOf(200L, 500L, 1_000L, 2_000L)
++        private const val SYSTEM_UI = "com.android.systemui"
+     }
+ 
+     private lateinit var service: BaseBlockingService
+@@ -52,7 +53,8 @@ class UiHider : BaseBlocker() {
+     private var config = UiHiderConfig()
+     private var blockerScope: CoroutineScope? = null
+     private var settingsJob: Job? = null
+-    private var settleRetryJob: Job? = null
++    private var watchJob: Job? = null
++    private val watchLock = Any()
+ 
+     private var screenWidth = 0
+     private var screenHeight = 0
+@@ -60,8 +62,9 @@ class UiHider : BaseBlocker() {
+ 
+     @Volatile private var scriptsByPackage: Map<String, List<CompiledScript>> = emptyMap()
+ 
+-    private var lastPackage = ""
+-    private var lastRunAt = 0L
++    @Volatile private var lastPackage = ""
++    @Volatile private var lastRunAt = 0L
++    @Volatile private var lastEvent: EventContext? = null
+ 
+     // Last overlay set handed to the manager; lets us skip re-posting an identical frame.
+     @Volatile private var lastCommands: List<DrawCommand> = emptyList()
+@@ -107,7 +110,7 @@ class UiHider : BaseBlocker() {
+     fun removeReceivers() {
+         try { service.unregisterReceiver(refreshReceiver) } catch (_: Exception) {}
+         settingsJob?.cancel()
+-        settleRetryJob?.cancel()
++        watchJob?.cancel()
+         blockerScope?.cancel()
+         blockerScope = null
+         clearOverlays()
+@@ -131,10 +134,10 @@ class UiHider : BaseBlocker() {
+         }
+         scriptsByPackage = newMap
+         if (!config.isActive) {
+-            settleRetryJob?.cancel()
++            watchJob?.cancel()
+             clearOverlays()
+         } else {
+-            scheduleCurrentWindowRetries()
++            startWatch()
+         }
+     }
+ 
+@@ -145,10 +148,11 @@ class UiHider : BaseBlocker() {
+ 
+         val scripts = scriptsByPackage[pkg]
+         if (scripts.isNullOrEmpty()) {
++            // An event from another app doesn't mean it is in front: a notification or a
++            // background app sends them too. The watch looks at the active window instead.
+             if (lastPackage != pkg) {
+-                settleRetryJob?.cancel()
+-                clearOverlays()
+                 lastPackage = pkg
++                startWatch()
+             }
+             return
+         }
+@@ -166,9 +170,18 @@ class UiHider : BaseBlocker() {
+             text = event.text.joinToString(" ").takeIf { it.isNotEmpty() },
+             className = event.className?.toString()
+         )
++        lastEvent = eventContext
+         runScripts(pkg, scripts, eventContext)
+-        if (packageChanged || isWindowChange) {
+-            scheduleSettleRetries(pkg, eventContext)
++        if (packageChanged || isWindowChange) startWatch()
++    }
++
++    /**
++     * Call for every event as it arrives. [doUiHiderCheck] only sees the newest event once the
++     * worker is free, so it can miss the only window change a quiet app sends.
++     */
++    fun onEventArrived(event: AccessibilityEvent) {
++        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && scriptsByPackage.isNotEmpty()) {
++            startWatch()
+         }
+     }
+ 
+@@ -208,9 +221,43 @@ class UiHider : BaseBlocker() {
+         }
+     }
+ 
+-    private fun scheduleCurrentWindowRetries() {
++    /**
++     * Looks at the active window now and again after short waits, then about once a second for as
++     * long as an app with scripts stays in front. Timing rules are in [HiderWatch].
++     */
++    private fun startWatch() {
++        // Its own lock: this runs on the main thread, and a script run can hold the other one.
++        synchronized(watchLock) {
++            watchJob?.cancel()
++            watchJob = blockerScope?.launch { watchActiveWindow() }
++        }
++    }
++
++    private suspend fun watchActiveWindow() {
++        if (scriptsByPackage.isEmpty()) return clearOverlays()
++        val watch = HiderWatch()
++        val power = service.getSystemService(Context.POWER_SERVICE) as PowerManager
++        while (true) {
++            if (!power.isInteractive) {
++                // Don't leave covers over the lock screen. The first event after waking starts again.
++                lastPackage = ""
++                return clearOverlays()
++            }
++            val front = checkActiveWindow(watch.isSettling)
++            val wait = watch.nextDelay(front, SystemClock.uptimeMillis())
++            if (watch.isWindowLost) clearOverlays()
++            delay(wait ?: return)
++        }
++    }
++
++    /** Runs the active app's scripts, or removes the overlays when it has none. */
++    private fun checkActiveWindow(settling: Boolean): Front {
++        // Once settled, don't replay the window change: a script could act on it every second.
++        if (!settling) lastEvent = null
+         val pkg = try {
+-            val root = service.rootInActiveWindow ?: return
++            // Quiet apps send no events, and only events clear Android's cached copy of the screen.
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) service.clearCache()
++            val root = service.rootInActiveWindow ?: return Front.UNKNOWN
+             try {
+                 root.packageName?.toString()
+             } finally {
+@@ -218,30 +265,28 @@ class UiHider : BaseBlocker() {
+             }
+         } catch (t: Throwable) {
+             Log.e("UiHider", "Error reading the active window", t)
+-            return
+-        } ?: return
++            return Front.UNKNOWN
++        } ?: return Front.UNKNOWN
+ 
+-        if (!scriptsByPackage[pkg].isNullOrEmpty()) {
+-            scheduleSettleRetries(
+-                pkg,
+-                EventContext("content", pkg, text = null, className = null)
+-            )
++        val scripts = scriptsByPackage[pkg]
++        if (scripts.isNullOrEmpty()) {
++            clearOverlays()
++            return if (pkg == SYSTEM_UI || pkg == service.packageName) Front.PASSING else Front.OTHER
+         }
+-    }
+-
+-    private fun scheduleSettleRetries(pkg: String, event: EventContext) {
+-        settleRetryJob?.cancel()
+-        settleRetryJob = blockerScope?.launch {
+-            for (delayMs in SETTLE_RETRY_DELAYS_MS) {
+-                delay(delayMs)
+-                val scripts = scriptsByPackage[pkg] ?: return@launch
+-                runScripts(pkg, scripts, event)
+-            }
++        // Busy apps already ran their scripts for a recent event.
++        val now = SystemClock.uptimeMillis()
++        if (settling || now - lastRunAt >= HiderWatch.STEADY_DELAY_MS) {
++            val event = lastEvent?.takeIf { it.packageName == pkg }
++                ?: EventContext("content", pkg, text = null, className = null)
++            runScripts(pkg, scripts, event)
+         }
++        return Front.SCRIPTED
+     }
+ 
+     /** Remove all overlays and invalidate the dedupe cache so the next run re-applies cleanly. */
++    @Synchronized
+     private fun clearOverlays() {
++        if (lastCommands.isEmpty()) return
+         overlay.clearAll()
+         lastCommands = emptyList()
+     }
+diff --git a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
+index 3da3d7aa..bd9ef539 100644
+--- a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
++++ b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
+@@ -115,6 +115,7 @@ class AppBlockerService : BaseBlockingService() {
+             grayScaleFilter.doGrayscaleCheck(event)
+             focusModeBlocker.doFocusModeCheck(event)
+             sipStretch.onEvent(event)
++            if (BuildConfig.SUPPORTS_UI_HIDER) uiHider.onEventArrived(event)
+         } catch (t: Throwable) {
+             Log.e("error", t.message ?: "Unknown error")
+             crashLogger.logNonFatalError(Exception(t))
+diff --git a/app/src/test/java/neth/iecal/curbox/blockers/uihider/HiderWatchTest.kt b/app/src/test/java/neth/iecal/curbox/blockers/uihider/HiderWatchTest.kt
+new file mode 100644
+index 00000000..da98592e
+--- /dev/null
++++ b/app/src/test/java/neth/iecal/curbox/blockers/uihider/HiderWatchTest.kt
+@@ -0,0 +1,72 @@
++package neth.iecal.curbox.blockers.uihider
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class HiderWatchTest {
++
++    private fun HiderWatch.settle(front: Front, now: Long = 0L) {
++        repeat(HiderWatch.SETTLE_DELAYS_MS.size) { nextDelay(front, now) }
++    }
++
++    @Test
++    fun `checks quickly after a window change whatever is in front`() {
++        for (front in Front.values()) {
++            val watch = HiderWatch()
++            val delays = HiderWatch.SETTLE_DELAYS_MS.map { watch.nextDelay(front, 0L) }
++            assertEquals(HiderWatch.SETTLE_DELAYS_MS.toList(), delays)
++            assertFalse(watch.isSettling)
++        }
++    }
++
++    @Test
++    fun `keeps checking for as long as a scripted app is in front`() {
++        val watch = HiderWatch()
++        watch.settle(Front.SCRIPTED)
++        repeat(1_000) {
++            assertEquals(HiderWatch.STEADY_DELAY_MS, watch.nextDelay(Front.SCRIPTED, it * 1_000L))
++        }
++    }
++
++    @Test
++    fun `stops when another app stays in front`() {
++        val watch = HiderWatch()
++        watch.nextDelay(Front.SCRIPTED, 0L)
++        repeat(HiderWatch.SETTLE_DELAYS_MS.size - 1) { watch.nextDelay(Front.OTHER, 0L) }
++        assertNull(watch.nextDelay(Front.OTHER, 0L))
++    }
++
++    @Test
++    fun `waits for the shade to close, up to the limit`() {
++        val watch = HiderWatch()
++        watch.settle(Front.SCRIPTED, now = 0L)
++        assertEquals(HiderWatch.STEADY_DELAY_MS, watch.nextDelay(Front.PASSING, 1_000L))
++        assertEquals(HiderWatch.STEADY_DELAY_MS, watch.nextDelay(Front.SCRIPTED, 50_000L))
++        assertEquals(HiderWatch.STEADY_DELAY_MS, watch.nextDelay(Front.PASSING, 169_000L))
++        assertNull(watch.nextDelay(Front.PASSING, 170_000L))
++    }
++
++    @Test
++    fun `does not wait behind the shade when no scripted app was open`() {
++        val watch = HiderWatch()
++        watch.settle(Front.PASSING)
++        assertNull(watch.nextDelay(Front.PASSING, 0L))
++    }
++
++    @Test
++    fun `one missing window is not a lost window`() {
++        val watch = HiderWatch()
++        watch.nextDelay(Front.UNKNOWN, 0L)
++        watch.nextDelay(Front.UNKNOWN, 0L)
++        assertFalse(watch.isWindowLost)
++        watch.nextDelay(Front.SCRIPTED, 0L)
++        watch.nextDelay(Front.UNKNOWN, 0L)
++        assertFalse(watch.isWindowLost)
++        watch.nextDelay(Front.UNKNOWN, 0L)
++        watch.nextDelay(Front.UNKNOWN, 0L)
++        assertTrue(watch.isWindowLost)
++    }
++}
+-- 
+2.43.0
+
