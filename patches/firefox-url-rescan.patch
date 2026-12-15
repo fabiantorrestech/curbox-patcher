@@ -1,26 +1,28 @@
-From 6e479602b66cb865d5cf284b259f4fe163d9ab3a Mon Sep 17 00:00:00 2001
+From 26c5556d592f2c47fa7d0f0211fe019b233d3074 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
-Date: Fri, 13 Nov 2026 23:11:24 -0600
+Date: Tue, 15 Dec 2026 00:36:22 -0600
 Subject: [PATCH] fix(website): re-read the browser url bar after a burst of
  events
 
 A link opened in Firefox from another app fires its accessibility events
 before the address bar exists, then goes quiet, so the landing page was
 never checked against keyword groups. Re-read the bar 0.8s and 2.5s after
-the last browser event, and fall back to a capped tree walk because the
-system id lookup cannot find Firefox's Compose address bar.
+the last browser event, while that browser is still in front.
+
+The re-read uses the same lookup and url filter as a normal event, so it
+also finds Firefox's Compose address bar and, like an event, leaves the
+current visit when the bar holds no url (Firefox's "Search").
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01AeXNKkBfqarSMLZWk676Bs
 ---
- .../curbox/trackers/WebsiteUsageTracker.kt    | 80 +++++++++++++++++--
- 1 file changed, 72 insertions(+), 8 deletions(-)
+ .../curbox/trackers/WebsiteUsageTracker.kt    | 44 +++++++++++++++++--
+ 1 file changed, 40 insertions(+), 4 deletions(-)
 
 diff --git a/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt b/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt
-index dee0285d..ea1e0aff 100644
+index b9620dbf..8a612b63 100644
 --- a/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt
 +++ b/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt
-@@ -34,6 +34,13 @@ class WebsiteUsageTracker {
+@@ -41,6 +41,12 @@ class WebsiteUsageTracker {
          // browser (e.g. Firefox/GeckoView) does not fire a url change or leave
          // event that would otherwise trigger a commit.
          private const val HEARTBEAT_MS = 15_000L
@@ -30,60 +32,49 @@ index dee0285d..ea1e0aff 100644
 +        // sure that first page is still checked.
 +        private const val URL_RESCAN_FIRST_DELAY_MS = 800L
 +        private const val URL_RESCAN_SECOND_DELAY_MS = 1_700L
-+        private const val URL_RESCAN_MAX_NODES = 500
      }
-
+ 
      private lateinit var service: BaseBlockingService
-@@ -52,6 +59,7 @@ class WebsiteUsageTracker {
-
+@@ -59,6 +65,7 @@ class WebsiteUsageTracker {
+ 
      private var settingsJob: Job? = null
      private var recheckJob: Job? = null
 +    private var urlRescanJob: Job? = null
      @Volatile private var destroyed = false
      @Volatile private var trackingEnabled = true
-
-@@ -117,7 +125,7 @@ class WebsiteUsageTracker {
-     private fun filterOutUrlFromPlainText(inputText: String?): String? {
-         if (inputText.isNullOrBlank()) return null
-
--        Log.d("website", "filtering url $inputText")
-+        Log.d("WebsiteUsageTracker", "Filtering a browser URL")
-         val urlRegex = Regex(
-             pattern = """(?:https?://|www\.)?[^\s<>\"']+""",
-             option = RegexOption.IGNORE_CASE
-@@ -162,11 +170,13 @@ class WebsiteUsageTracker {
+ 
+@@ -196,11 +203,15 @@ class WebsiteUsageTracker {
              return
          }
-
-+        scheduleUrlRescan(packageName)
-+
-         val rootNode = service.rootInActiveWindow ?: return
-         val urlBarInfo = URL_BAR_ID_LIST[packageName] ?: return
-
  
--        Log.d("w source node",event.source.toString())
-+        Log.d("WebsiteUsageTracker", "Browser accessibility event received")
-         try {
-             val nodes = AccessibilityHelper.findElementById(
-                 rootNode,
-@@ -175,7 +185,7 @@ class WebsiteUsageTracker {
-                 event.source,
-                 urlBarInfo.displayUrlBarId
-             ) ?: return
--            Log.d("found node",nodes.toString())
-+            Log.d("WebsiteUsageTracker", "Browser URL field found")
-             val text = (nodes.text ?: nodes.contentDescription).toString()
-
-             if (text.isNotEmpty()) {
-@@ -186,10 +196,63 @@ class WebsiteUsageTracker {
-                 }
-             }
-         } catch (e: Exception) {
--            Log.e("WebsiteUsageTracker", "Failed to find node", e)
-+            Log.e("WebsiteUsageTracker", "Failed to find node (${e.javaClass.simpleName})")
-+        }
+-        val rootNode = service.rootInActiveWindow ?: return
+-        val urlBarInfo = URL_BAR_ID_LIST[packageName] ?: return
+-
++        scheduleUrlRescan(packageName)
+ 
++        val rootNode = service.rootInActiveWindow ?: return
+         if (BuildConfig.DEBUG) Log.d("w source node", event.source.toString())
++        readUrlBar(packageName, rootNode, event.source)
 +    }
 +
++    private fun readUrlBar(packageName: String, rootNode: AccessibilityNodeInfo, source: AccessibilityNodeInfo?) {
++        val urlBarInfo = URL_BAR_ID_LIST[packageName] ?: return
+         try {
+             val nodes = urlBarInfo.overlayUrlBarIds.firstNotNullOfOrNull { id ->
+                 AccessibilityHelper.findElementById(rootNode, id)
+@@ -209,7 +220,7 @@ class WebsiteUsageTracker {
+                 rootNode,
+                 urlBarInfo.displayUrlBarId
+             ) ?: AccessibilityHelper.findElementById(
+-                event.source,
++                source,
+                 urlBarInfo.displayUrlBarId
+             ) ?: return
+             if (BuildConfig.DEBUG) Log.d("found node", nodes.toString())
+@@ -230,6 +241,30 @@ class WebsiteUsageTracker {
+         }
+     }
+ 
 +    // Each new browser event restarts the wait, so the bar is read after the burst ends.
 +    private fun scheduleUrlRescan(packageName: String) {
 +        if (destroyed) return
@@ -102,81 +93,16 @@ index dee0285d..ea1e0aff 100644
 +            val rootNode = service.rootInActiveWindow ?: return
 +            // Only read the bar while that browser is still on screen.
 +            if (rootNode.packageName?.toString() != packageName) return
-+            val urlBarInfo = URL_BAR_ID_LIST[packageName] ?: return
-+            val node = AccessibilityHelper.findElementById(rootNode, urlBarInfo.displayUrlBarId)
-+                ?: findNodeByIdInTree(rootNode, urlBarInfo.displayUrlBarId)
-+                ?: return
-+            val text = (node.text ?: node.contentDescription)?.toString().orEmpty()
-+            if (text.isEmpty()) return
-+
-+            val siteInfo = extractSiteInfo(filterOutUrlFromPlainText(text) ?: text)
-+            if (siteInfo.domain.isNotEmpty()) {
-+                mainHandler.post { observeWebsite(packageName, siteInfo) }
-+            }
-+        } catch (e: CancellationException) {
-+            throw e
++            readUrlBar(packageName, rootNode, null)
 +        } catch (e: Exception) {
 +            Log.e("WebsiteUsageTracker", "Failed to rescan url bar (${e.javaClass.simpleName})")
-         }
-     }
-
-+    // Firefox draws its address bar with Compose, whose tags the system id lookup cannot
-+    // find, so walk the tree from the top. The bar sits near the top, so a small cap is enough.
-+    private fun findNodeByIdInTree(root: AccessibilityNodeInfo, id: String): AccessibilityNodeInfo? {
-+        val queue = ArrayDeque<AccessibilityNodeInfo>()
-+        queue.addLast(root)
-+        var visited = 0
-+        while (queue.isNotEmpty() && visited < URL_RESCAN_MAX_NODES) {
-+            val node = queue.removeFirst()
-+            visited++
-+            if (node.viewIdResourceName == id) return node
-+            for (i in 0 until node.childCount) {
-+                node.getChild(i)?.let { queue.addLast(it) }
-+            }
 +        }
-+        return null
 +    }
 +
      private data class SiteInfo(val domain: String, val urlIdentifier: String)
      private data class HourSlice(val date: String, val hour: Int, val durationMs: Long)
-
-@@ -197,7 +260,7 @@ class WebsiteUsageTracker {
-         if (destroyed) return
-         if (siteInfo.urlIdentifier == currentUrlIdentifier && packageName == currentPackage) return
-
--        Log.d("saving session", siteInfo.urlIdentifier)
-+        Log.d("WebsiteUsageTracker", "Saving a website session")
-         saveSession()
-         currentDomain = siteInfo.domain
-         currentUrlIdentifier = siteInfo.urlIdentifier
-@@ -306,7 +369,7 @@ class WebsiteUsageTracker {
-                 } catch (e: CancellationException) {
-                     throw e
-                 } catch (e: Exception) {
--                    Log.e("WebsiteUsageTracker", "Failed to save initial website trace", e)
-+                    Log.e("WebsiteUsageTracker", "Failed to save initial website trace (${e.javaClass.simpleName})")
-                 }
-             }
-         }
-@@ -347,7 +410,7 @@ class WebsiteUsageTracker {
-                         lastVisited = wallNow
-                     )
-                     websiteStatsDao.insertIfAbsent(entity)
--                    Log.d("saving session", entity.toString())
-+                    Log.d("WebsiteUsageTracker", "Updating a website session")
-                     websiteStatsDao.addTime(
-                         slice.date,
-                         packageName,
-@@ -360,7 +423,7 @@ class WebsiteUsageTracker {
-             } catch (e: CancellationException) {
-                 throw e
-             } catch (e: Exception) {
--                Log.e("WebsiteUsageTracker", "Failed to save website trace", e)
-+                Log.e("WebsiteUsageTracker", "Failed to save website trace (${e.javaClass.simpleName})")
-             }
-         }
-     }
-@@ -370,6 +433,7 @@ class WebsiteUsageTracker {
+ 
+@@ -410,6 +445,7 @@ class WebsiteUsageTracker {
          destroyed = true
          settingsJob?.cancel()
          recheckJob?.cancel()
@@ -185,5 +111,5 @@ index dee0285d..ea1e0aff 100644
          try {
              leaveCurrentWebsite()
 -- 
-2.54.0.windows.1
+2.43.0
 

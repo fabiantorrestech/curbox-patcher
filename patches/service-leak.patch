@@ -1,6 +1,6 @@
-From 2e319cc4a79e71adea085ae49572b7d7207046d6 Mon Sep 17 00:00:00 2001
+From c5b7d02c247cc3e0fc659adbac71f3a135e2d6a0 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
-Date: Mon, 16 Nov 2026 01:09:51 -0600
+Date: Tue, 15 Dec 2026 00:42:19 -0600
 Subject: [PATCH] fix(app blocker): restart the blocker process after a few
  service restarts
 
@@ -16,37 +16,43 @@ after onDestroy finishes. Trackers already save synchronously there, and
 pending SharedPreferences writes are flushed before the posted stop runs.
 The next bind starts a fresh process.
 
+Code in this process that gets no onDestroy, such as a notification
+listener, can register a save step with
+DeadServiceRecycler.runBeforeProcessExit(key) { ... }; each runs on the
+main thread right before the stop.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../curbox/services/AppBlockerService.kt      |  1 +
- .../curbox/services/DeadServiceRecycler.kt    | 45 +++++++++++++++++++
- 2 files changed, 46 insertions(+)
+ .../curbox/services/DeadServiceRecycler.kt    | 69 +++++++++++++++++++
+ 2 files changed, 70 insertions(+)
  create mode 100644 app/src/main/java/neth/iecal/curbox/services/DeadServiceRecycler.kt
 
 diff --git a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-index 12119e77..c98fce28 100644
+index 2cce7d70..866b7cc0 100644
 --- a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 +++ b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-@@ -291,6 +291,7 @@ class AppBlockerService : BaseBlockingService() {
-         cleanupFeature("reel usage") { reelUsageTracker.onDestroy() }
-         cleanupFeature("website usage") { websiteUsageTracker.onDestroy() }
+@@ -320,6 +320,7 @@ class AppBlockerService : BaseBlockingService() {
          cleanupFeature("app usage") { appUsageTracker.onDestroy() }
+         cleanupFeature("ghost apps") { ghostAppDetector.onDestroy() }
+         cleanupFeature("launcher suspension") { launcherSuspender.onDestroy() }
 +        DeadServiceRecycler.onServiceDestroyed()
      }
  
      private inline fun cleanupFeature(name: String, cleanup: () -> Unit) {
 diff --git a/app/src/main/java/neth/iecal/curbox/services/DeadServiceRecycler.kt b/app/src/main/java/neth/iecal/curbox/services/DeadServiceRecycler.kt
 new file mode 100644
-index 00000000..11193091
+index 00000000..985fa57f
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/services/DeadServiceRecycler.kt
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,69 @@
 +package neth.iecal.curbox.services
 +
 +import android.os.Handler
 +import android.os.Looper
 +import android.os.Process
 +import android.util.Log
++import java.util.concurrent.ConcurrentHashMap
 +
 +/**
 + * Restarts the blocker process after a few blocker services have ended in it.
@@ -61,10 +67,9 @@ index 00000000..11193091
 + * Only a new process frees them. Once [MAX_ENDED_SERVICES] have ended, the process stops itself
 + * right after the latest one is cleaned up. Nothing is lost: the trackers save synchronously in
 + * onDestroy, and Android writes pending SharedPreferences to disk after onDestroy returns, before
-+ * the posted stop runs. The notification listener lives in this process too and never sees an
-+ * onDestroy, so the notification filter writes its counts and list entries first; only the tap
-+ * actions of saved notifications (kept in memory) are lost. When the system binds the services
-+ * again it starts a fresh process.
++ * the posted stop runs. Anything else in this process that never sees an onDestroy (such as a
++ * notification listener) saves its state through [runBeforeProcessExit]. When the system binds
++ * the services again it starts a fresh process.
 + *
 + * Normal use rarely restarts the service, so most processes never get here.
 + */
@@ -75,13 +80,37 @@ index 00000000..11193091
 +
 +    private var endedServices = 0 // main thread only
 +
++    private val beforeExit = ConcurrentHashMap<String, () -> Unit>()
++
++    init {
++        // The notification filter's listener runs in this process and gets no onDestroy.
++        runBeforeProcessExit("notification filter") {
++            neth.iecal.curbox.blockers.NotificationFilter.flushBeforeProcessExit()
++        }
++    }
++
++    /**
++     * Runs [save] on the main thread right before this process stops itself. Registering the same
++     * [key] again replaces the earlier action, so it is safe to call on every setup. The stop waits
++     * for [save], so keep it to a couple of seconds at most.
++     */
++    fun runBeforeProcessExit(key: String, save: () -> Unit) {
++        beforeExit[key] = save
++    }
++
 +    /** Call at the end of AppBlockerService.onDestroy, on the main thread. */
 +    fun onServiceDestroyed() {
 +        endedServices++
 +        if (endedServices < MAX_ENDED_SERVICES) return
 +        Log.w(TAG, "$endedServices blocker services ended in this process; restarting it to free them")
 +        Handler(Looper.getMainLooper()).post {
-+            runCatching { neth.iecal.curbox.blockers.NotificationFilter.flushBeforeProcessExit() }
++            beforeExit.forEach { (key, save) ->
++                try {
++                    save()
++                } catch (t: Throwable) {
++                    Log.e(TAG, "Saving $key before the restart failed (${t.javaClass.simpleName})")
++                }
++            }
 +            Process.killProcess(Process.myPid())
 +        }
 +    }

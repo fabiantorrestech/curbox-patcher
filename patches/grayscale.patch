@@ -1,6 +1,6 @@
-From 930d8b1dccab88988c0af867edafa5b43202ce1d Mon Sep 17 00:00:00 2001
+From bd3dfb4650cb7f14b323733370324e8b37bcab9f Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
-Date: Sun, 8 Nov 2026 19:05:14 -0600
+Date: Tue, 15 Dec 2026 00:38:52 -0600
 Subject: [PATCH] fix(grayscale): never switch off a filter Curbox did not
  switch on
 
@@ -11,82 +11,134 @@ filters from the user or other apps (e.g. GrayScaler+) alone:
   Curbox's own enable; a timed-out enable claims nothing.
 - If the filter goes off while Curbox owns it, someone else took over and
   Curbox gives up ownership.
-- Commands are serialized so an async Shizuku "off" cannot overtake an
-  earlier "on".
+- Commands are serialized so an async Shizuku or Commitment Lock "off"
+  cannot overtake an earlier "on".
 - Ownership is persisted in noBackupFilesDir so a restore cannot bring
   back a stale value.
 
-GrayScaleFilter only routes its enable/disable calls through
-GrayscaleOwner, keeping the patch small on top of upstream.
+Every way Curbox switches the system filter goes through GrayscaleOwner:
+writing the setting, and pressing the user's accessibility shortcut. So
+opening Curbox, leaving a gray app, and pausing or removing the last
+grayscale group only switch off a filter Curbox itself switched on.
+Curbox's own gray overlay needs no owner and is unchanged.
+
+Because GrayscaleOwner presses the shortcut again only after the last
+press landed, a newer press now takes over the older press's settle
+check instead of being skipped, so a quick switch back to a color app
+does not wait for the owner's timeout.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01AeXNKkktrGXMGKErQQNrvR
 ---
- .../curbox/anti_stimulants/GrayScaleFilter.kt |   9 +-
- .../curbox/anti_stimulants/GrayscaleOwner.kt  | 118 ++++++++++++++++
+ .../curbox/anti_stimulants/GrayScaleFilter.kt |  38 +++---
+ .../curbox/anti_stimulants/GrayscaleOwner.kt  | 125 +++++++++++++++++
  .../anti_stimulants/GrayscaleOwnership.kt     |  81 +++++++++++
  .../anti_stimulants/GrayscaleOwnershipTest.kt | 128 ++++++++++++++++++
- 4 files changed, 333 insertions(+), 3 deletions(-)
+ 4 files changed, 356 insertions(+), 16 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayscaleOwner.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayscaleOwnership.kt
  create mode 100644 app/src/test/java/neth/iecal/curbox/anti_stimulants/GrayscaleOwnershipTest.kt
 
 diff --git a/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayScaleFilter.kt b/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayScaleFilter.kt
-index ad7d82b5..f739944e 100644
+index bfea1d56..a1c5d80a 100644
 --- a/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayScaleFilter.kt
 +++ b/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayScaleFilter.kt
-@@ -34,6 +34,7 @@ class GrayScaleFilter : BaseBlocker() {
+@@ -38,8 +38,9 @@ class GrayScaleFilter : BaseBlocker() {
  
      private lateinit var service: BaseBlockingService
      private val grayscaleControl = GrayscaleControl()
-+    private val grayscaleOwner = GrayscaleOwner(grayscaleControl)
++    private val grayscaleOwner = GrayscaleOwner(grayscaleControl) { _, on -> switchSystemGrayscale(on) }
+     private var overlayManager: GrayscaleOverlayManager? = null
+-    private var shortcutPressPending = false
++    private var shortcutSettleCheck: Runnable? = null
+     private var shortcutWorks = true
      private var ignoredGrayScalePackages: List<String> = listOf()
      private var lastPackageName: String? = null
-     private var settingsJob: Job? = null
-@@ -69,7 +70,7 @@ class GrayScaleFilter : BaseBlocker() {
-         lastPackageName = currentPackageName
- 
-         if (currentPackageName == service.packageName) {
--            grayscaleControl.disableGrayscale(service)
-+            grayscaleOwner.request(false)
-             return
+@@ -127,7 +128,7 @@ class GrayScaleFilter : BaseBlocker() {
+             val shortcutAction = if (shortcutWorks) GrayscaleControl.shortcutToggleAction(service) else null
+             if (shortcutAction != null) {
+                 setOverlay(false)
+-                toggleThroughShortcut(enable, shortcutAction)
++                grayscaleOwner.request(enable)
+             } else {
+                 setOverlay(enable)
+             }
+@@ -135,29 +136,32 @@ class GrayScaleFilter : BaseBlocker() {
          }
- 
-@@ -108,10 +109,10 @@ class GrayScaleFilter : BaseBlocker() {
- 
-         if (shouldGrayscale) {
-             Log.d("GrayScaleFilter", "Enabling monochrome for $currentPackageName")
+         // Access was granted while the overlay was up: hand over to the system filter.
+         setOverlay(false)
+-        if (grayscaleControl.isGrayscaleEnabled(service) == enable) return
+-        if (enable) {
+-            Log.d("GrayScaleFilter", "Enabling monochrome for $lastPackageName")
 -            grayscaleControl.enableGrayscale(service)
-+            grayscaleOwner.request(true)
-         } else {
-             Log.d("GrayScaleFilter", "Disabling monochrome for $currentPackageName")
+-        } else {
+-            Log.d("GrayScaleFilter", "Disabling monochrome for $lastPackageName")
 -            grayscaleControl.disableGrayscale(service)
-+            grayscaleOwner.request(false)
++        grayscaleOwner.request(enable)
++    }
++
++    /** Runs a command [grayscaleOwner] decided on, so a filter someone else turned on stays on. */
++    private fun switchSystemGrayscale(enable: Boolean) {
++        if (GrayscaleControl.canUseSystemGrayscale(service)) {
++            if (enable) grayscaleControl.enableGrayscale(service) else grayscaleControl.disableGrayscale(service)
++            return
          }
++        val shortcutAction = if (shortcutWorks) GrayscaleControl.shortcutToggleAction(service) else null
++        if (shortcutAction != null) toggleThroughShortcut(enable, shortcutAction)
      }
  
-@@ -127,6 +128,7 @@ class GrayScaleFilter : BaseBlocker() {
+     /**
+      * Presses the user's accessibility shortcut, which flips system grayscale on or off.
+-     * The switch lands a moment later, so a second press before then would undo the first.
++     * The switch lands a moment later. [grayscaleOwner] presses again only after the last press
++     * landed or timed out, so a newer press takes over the older press's check.
+      */
+     private fun toggleThroughShortcut(enable: Boolean, action: Int) {
+         if (grayscaleControl.isGrayscaleEnabled(service) == enable) return
+-        if (shortcutPressPending) return
+-        shortcutPressPending = true
++        shortcutSettleCheck?.let { handler.removeCallbacks(it) }
+         Log.d("GrayScaleFilter", "Pressing accessibility shortcut, grayscale=$enable for $lastPackageName")
+         service.performGlobalAction(action)
+-        handler.postDelayed({
+-            shortcutPressPending = false
+-            if (destroyed) return@postDelayed
++        shortcutSettleCheck = Runnable {
++            shortcutSettleCheck = null
++            if (destroyed) return@Runnable
+             if (grayscaleControl.isGrayscaleEnabled(service) != enable) {
+                 // Something like a confirm dialog got in the way. Use the overlay until the
+                 // next refresh instead of pressing the shortcut over and over.
+@@ -165,7 +169,7 @@ class GrayScaleFilter : BaseBlocker() {
+                 shortcutWorks = false
+             }
+             recheckCurrentPackage()
+-        }, SHORTCUT_SETTLE_MS)
++        }.also { handler.postDelayed(it, SHORTCUT_SETTLE_MS) }
+     }
+ 
+     private fun setOverlay(enable: Boolean) {
+@@ -190,6 +194,7 @@ class GrayScaleFilter : BaseBlocker() {
  
      fun setup(service: BaseBlockingService) {
          this.service = service
 +        grayscaleOwner.attach(service)
          destroyed = false
+         shortcutWorks = true
          handler.removeCallbacks(scheduleChecker)
-         handler.postDelayed(scheduleChecker, 60_000L - System.currentTimeMillis() % 60_000L)
-@@ -178,6 +180,7 @@ class GrayScaleFilter : BaseBlocker() {
+@@ -259,6 +264,7 @@ class GrayScaleFilter : BaseBlocker() {
          }
          settingsJob?.cancel()
          handler.removeCallbacksAndMessages(null)
 +        grayscaleOwner.detach()
-     }
- 
-     private val refreshReceiver = object : BroadcastReceiver() {
+         try {
+             overlayManager?.hide()
+         } catch (error: Exception) {
 diff --git a/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayscaleOwner.kt b/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayscaleOwner.kt
 new file mode 100644
-index 00000000..3556622b
+index 00000000..23a5cc23
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayscaleOwner.kt
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,125 @@
 +package neth.iecal.curbox.anti_stimulants
 +
 +import android.content.Context
@@ -102,9 +154,15 @@ index 00000000..3556622b
 +/**
 + * Switches the system grayscale filter for [GrayScaleFilter] without touching a filter the user or
 + * another app switched on. Watches the system setting and applies [GrayscaleOwnership]'s rules.
-+ * Everything runs on the main thread.
++ * [switch] carries out a command (writing the setting, or pressing the accessibility shortcut);
++ * whether it landed is read back from the setting. Everything runs on the main thread.
 + */
-+class GrayscaleOwner(private val control: GrayscaleControl) {
++class GrayscaleOwner(
++    private val control: GrayscaleControl,
++    private val switch: (Context, Boolean) -> Unit = { context, on ->
++        if (on) control.enableGrayscale(context) else control.disableGrayscale(context)
++    }
++) {
 +
 +    companion object {
 +        private const val TAG = "GrayscaleOwner"
@@ -175,18 +233,19 @@ index 00000000..3556622b
 +            when (command) {
 +                GrayscaleOwnership.Command.ENABLE -> {
 +                    Log.d(TAG, "Enabling monochrome")
-+                    control.enableGrayscale(context)
++                    switch(context, true)
 +                }
 +                GrayscaleOwnership.Command.DISABLE -> {
 +                    Log.d(TAG, "Disabling monochrome")
-+                    control.disableGrayscale(context)
++                    switch(context, false)
 +                }
 +                GrayscaleOwnership.Command.NONE -> return
 +            }
 +
 +            handler.removeCallbacks(timeout)
 +            handler.postDelayed(timeout, COMMAND_TIMEOUT_MS)
-+            // The direct WRITE_SECURE_SETTINGS path lands immediately; Shizuku reports via the observer.
++            // The direct WRITE_SECURE_SETTINGS path lands immediately; Shizuku, the Commitment Lock
++            // app and the accessibility shortcut report via the observer.
 +            update { ctx, s -> s.observed(control.isGrayscaleEnabled(ctx)) }
 +        } catch (e: Exception) {
 +            Log.e(TAG, "Grayscale update failed (${e.javaClass.simpleName})")
@@ -427,5 +486,5 @@ index 00000000..89cd8b25
 +    }
 +}
 -- 
-2.54.0.windows.1
+2.43.0
 

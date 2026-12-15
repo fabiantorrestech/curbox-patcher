@@ -1,24 +1,48 @@
-From f947768c24b113c89b2e48cd11bea59c7bbb685a Mon Sep 17 00:00:00 2001
+From 251973333a54ed27b6cac0b439b92fe5a5c235a0 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
-Date: Mon, 30 Nov 2026 12:08:07 -0600
+Date: Tue, 15 Dec 2026 00:41:18 -0600
 Subject: [PATCH] Keep browsing and user input out of diagnostic logs
 
+Crash logs and Android log messages keep only the error type and where it
+happened, not error messages, script output or the websites you visited.
+
+- CrashLogger writes exception class names and stack frames (and those of
+  their causes) without messages, since callers often wrap the real error
+  in Exception(t).
+- Reel detector and UI hider script errors no longer print the error text,
+  the script's label or its output.
+- The blocker service, the timer notification, website tracking and the
+  keyword blocker's website checks log only the error type.
+- Code new in Curbox 8 that logged exception objects does the same:
+  launcher suspension, focus stats, the Commitment Lock bridge, releasing
+  the old lock, and website list cleanup.
+
+Curbox 8 already keeps stated intents and website lists out of release
+logs, so those changes are no longer needed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../main/java/neth/iecal/curbox/CrashLogger.kt   | 16 +++++++++++-----
- .../curbox/anti_stimulants/MindfulMessage.kt     |  2 +-
- .../iecal/curbox/blockers/ReelScriptRunner.kt    |  4 ++--
- .../iecal/curbox/blockers/uihider/UiHider.kt     |  6 +++---
- .../iecal/curbox/services/AppBlockerService.kt   |  2 +-
- .../fragments/main/usage/AllAppsUsageFragment.kt |  2 +-
- .../neth/iecal/curbox/utils/TimerNotification.kt |  2 +-
- 7 files changed, 20 insertions(+), 14 deletions(-)
+ .../java/neth/iecal/curbox/CrashLogger.kt     | 25 +++++++++++++++----
+ .../neth/iecal/curbox/blockers/AppBlocker.kt  |  2 +-
+ .../iecal/curbox/blockers/FocusModeBlocker.kt |  2 +-
+ .../iecal/curbox/blockers/KeywordBlocker.kt   |  2 +-
+ .../iecal/curbox/blockers/ReelScriptRunner.kt |  4 +--
+ .../iecal/curbox/blockers/uihider/UiHider.kt  |  6 ++---
+ .../curbox/services/AppBlockerService.kt      |  4 +--
+ .../curbox/trackers/WebsiteUsageTracker.kt    |  6 ++---
+ .../appBlocker/AppBlockerSettingViewModel.kt  |  2 +-
+ .../iecal/curbox/utils/AntiUninstallBridge.kt |  2 +-
+ .../iecal/curbox/utils/LauncherSuspender.kt   |  2 +-
+ .../curbox/utils/ServiceProtectionManager.kt  |  2 +-
+ .../iecal/curbox/utils/TimerNotification.kt   |  2 +-
+ 13 files changed, 38 insertions(+), 23 deletions(-)
 
 diff --git a/app/src/main/java/neth/iecal/curbox/CrashLogger.kt b/app/src/main/java/neth/iecal/curbox/CrashLogger.kt
-index 1fae175c..4b1291ab 100644
+index 1fae175c..d1fa5833 100644
 --- a/app/src/main/java/neth/iecal/curbox/CrashLogger.kt
 +++ b/app/src/main/java/neth/iecal/curbox/CrashLogger.kt
 @@ -19,14 +19,14 @@ class CrashLogger(private val context: Context) : Thread.UncaughtExceptionHandle
-
+ 
      override fun uncaughtException(thread: Thread, throwable: Throwable) {
          try {
 -            Log.e("Crash", throwable.printStackTrace().toString())
@@ -33,23 +57,32 @@ index 1fae175c..4b1291ab 100644
 +            writeStackTrace(printWriter, throwable)
              printWriter.flush()
              printWriter.close()
-
-@@ -35,24 +35,30 @@ class CrashLogger(private val context: Context) : Thread.UncaughtExceptionHandle
+ 
+@@ -35,24 +35,39 @@ class CrashLogger(private val context: Context) : Thread.UncaughtExceptionHandle
              }
              context.startActivity(intent)
          } catch (e: Exception) {
 -            e.printStackTrace()
 +            Log.e("Crash", "Failed to save the crash log (${e.javaClass.simpleName})")
          }
-
+ 
          // Kill the current process to prevent the system's "app has crashed" dialog
          android.os.Process.killProcess(android.os.Process.myPid())
          System.exit(10)
      }
 +
++    // Error messages can hold what the user browsed or typed, so only types and places are kept.
++    // Causes are kept too, since callers often wrap the real error in Exception(t).
 +    private fun writeStackTrace(writer: PrintWriter, error: Throwable) {
-+        writer.println(error.javaClass.name)
-+        error.stackTrace.forEach { writer.println("\tat $it") }
++        var current: Throwable? = error
++        var prefix = ""
++        val seen = HashSet<Throwable>()
++        while (current != null && seen.add(current)) {
++            writer.println(prefix + current.javaClass.name)
++            current.stackTrace.forEach { writer.println("\tat $it") }
++            current = current.cause
++            prefix = "Caused by: "
++        }
 +    }
 +
      fun logNonFatalError(exception: Exception) {
@@ -68,24 +101,50 @@ index 1fae175c..4b1291ab 100644
          }
      }
  }
-diff --git a/app/src/main/java/neth/iecal/curbox/anti_stimulants/MindfulMessage.kt b/app/src/main/java/neth/iecal/curbox/anti_stimulants/MindfulMessage.kt
-index 121c0062..05501e78 100644
---- a/app/src/main/java/neth/iecal/curbox/anti_stimulants/MindfulMessage.kt
-+++ b/app/src/main/java/neth/iecal/curbox/anti_stimulants/MindfulMessage.kt
-@@ -101,7 +101,7 @@ class MindfulMessage {
-                 val text = intent.getStringExtra("intent_text") ?: return
-                 val duration = intent.getLongExtra("duration_ms", 0)
-                 activeIntents[pkg] = Pair(text, System.currentTimeMillis() + duration)
--                Log.d("active intent", activeIntents.toString())
-+                Log.d("active intent", "Updated active intent (${activeIntents.size} total)")
-             }
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+index 93de123e..9e293656 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+@@ -548,7 +548,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+             } catch (e: CancellationException) {
+                 throw e
+             } catch (t: Throwable) {
+-                Log.e("AppBlocker", "Launcher suspension refresh failed", t)
++                Log.e("AppBlocker", "Launcher suspension refresh failed (${t.javaClass.simpleName})")
+                 CrashLogger(service).logNonFatalError(Exception(t))
+             } finally {
+                 onApplied?.invoke()
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/FocusModeBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/FocusModeBlocker.kt
+index 9062ba9a..db02675f 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/FocusModeBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/FocusModeBlocker.kt
+@@ -386,7 +386,7 @@ class FocusModeBlocker : BaseBlocker() {
+                 } catch (e: CancellationException) {
+                     throw e
+                 } catch (t: Throwable) {
+-                    Log.e("FocusMode", "Failed to reconcile focus stats", t)
++                    Log.e("FocusMode", "Failed to reconcile focus stats (${t.javaClass.simpleName})")
+                     crashLogger.logNonFatalError(Exception(t))
+                 }
+ 
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt
+index 5f870e96..91a0a0d5 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt
+@@ -488,7 +488,7 @@ class KeywordBlocker : BaseBlocker() {
+             evaluateAndBlock(observation.packageName, observation.urlIdentifier)
+         } catch (error: Throwable) {
+             if (error is CancellationException) throw error
+-            Log.e("KeywordBlocker", "Failed to recheck current website", error)
++            Log.e("KeywordBlocker", "Failed to recheck current website (${error.javaClass.simpleName})")
          }
      }
+ 
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/ReelScriptRunner.kt b/app/src/main/java/neth/iecal/curbox/blockers/ReelScriptRunner.kt
-index 21a36386..bb5cb394 100644
+index a8bf5065..69b45d93 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/ReelScriptRunner.kt
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/ReelScriptRunner.kt
-@@ -73,7 +73,7 @@ class ReelScriptRunner {
+@@ -75,7 +75,7 @@ class ReelScriptRunner {
                  try {
                      put(packageName, Parser.parse(data.scriptSource))
                  } catch (error: ScriptError) {
@@ -94,7 +153,7 @@ index 21a36386..bb5cb394 100644
                      crashLogger.logNonFatalError(error)
                  }
              }
-@@ -112,7 +112,7 @@ class ReelScriptRunner {
+@@ -114,7 +114,7 @@ class ReelScriptRunner {
              val result = Interpreter(runtime, budget).run(program) as? String ?: return null
              reelDetectionFromScriptResult(result, data.comparisonResultCleanser, data.positionMarker)
          } catch (error: ScriptError) {
@@ -104,10 +163,10 @@ index 21a36386..bb5cb394 100644
              null
          } finally {
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt b/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
-index 399d4c19..93206235 100644
+index e44f4c22..fdeca074 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
-@@ -125,7 +125,7 @@ class UiHider : BaseBlocker() {
+@@ -144,7 +144,7 @@ class UiHider : BaseBlocker() {
                      newMap.getOrPut(script.packageName) { ArrayList() }
                          .add(CompiledScript(script.id.ifEmpty { script.packageName }, program))
                  } catch (e: ScriptError) {
@@ -116,7 +175,7 @@ index 399d4c19..93206235 100644
                  }
              }
          }
-@@ -189,10 +189,10 @@ class UiHider : BaseBlocker() {
+@@ -208,10 +208,10 @@ class UiHider : BaseBlocker() {
                          commands.add(cmd.copy(key = "${compiled.id}::${cmd.key}"))
                      }
                  } catch (e: ScriptError) {
@@ -130,41 +189,123 @@ index 399d4c19..93206235 100644
                      runtime.finish()
                  }
 diff --git a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-index 3da3d7aa..12119e77 100644
+index 87fbe5bf..2cce7d70 100644
 --- a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 +++ b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-@@ -116,7 +116,7 @@ class AppBlockerService : BaseBlockingService() {
-             focusModeBlocker.doFocusModeCheck(event)
+@@ -122,7 +122,7 @@ class AppBlockerService : BaseBlockingService() {
              sipStretch.onEvent(event)
+             nudges.onEvent(event)
          } catch (t: Throwable) {
 -            Log.e("error", t.message ?: "Unknown error")
 +            Log.e("AppBlockerService", "Blocker service failed (${t.javaClass.simpleName})")
              crashLogger.logNonFatalError(Exception(t))
          }
-
-diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/usage/AllAppsUsageFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/usage/AllAppsUsageFragment.kt
-index b011498a..f1b3b6bc 100644
---- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/usage/AllAppsUsageFragment.kt
-+++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/usage/AllAppsUsageFragment.kt
-@@ -710,7 +710,7 @@ class AllAppsUsageFragment : Fragment() {
-                     it.packageName == stats.packageName && (it.totalTime > 0L || it.reelCount > 0)
+ 
+@@ -221,7 +221,7 @@ class AppBlockerService : BaseBlockingService() {
+                     if (t is CancellationException) throw t
+ 
+                     crashLogger.logNonFatalError(Exception(t))
+-                    Log.e("KeywordBlocker", "Website observation check failed", t)
++                    Log.e("KeywordBlocker", "Website observation check failed (${t.javaClass.simpleName})")
                  }
-
--                Log.d("website stats", browserWebsites.toString())
-+                Log.d("website stats", "Loaded ${browserWebsites.size} website summaries")
-                 if (browserWebsites.isNotEmpty()) {
-                     binding.threadContainer.visibility = View.VISIBLE
-                     val top5 = browserWebsites.take(5)
+             }
+         }
+diff --git a/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt b/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt
+index 8a612b63..02466800 100644
+--- a/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt
++++ b/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt
+@@ -237,7 +237,7 @@ class WebsiteUsageTracker {
+                 mainHandler.post { observeWebsite(packageName, siteInfo) }
+             }
+         } catch (e: Exception) {
+-            Log.e("WebsiteUsageTracker", "Failed to find node", e)
++            Log.e("WebsiteUsageTracker", "Failed to find node (${e.javaClass.simpleName})")
+         }
+     }
+ 
+@@ -381,7 +381,7 @@ class WebsiteUsageTracker {
+                 } catch (e: CancellationException) {
+                     throw e
+                 } catch (e: Exception) {
+-                    Log.e("WebsiteUsageTracker", "Failed to save initial website trace", e)
++                    Log.e("WebsiteUsageTracker", "Failed to save initial website trace (${e.javaClass.simpleName})")
+                 }
+             }
+         }
+@@ -435,7 +435,7 @@ class WebsiteUsageTracker {
+             } catch (e: CancellationException) {
+                 throw e
+             } catch (e: Exception) {
+-                Log.e("WebsiteUsageTracker", "Failed to save website trace", e)
++                Log.e("WebsiteUsageTracker", "Failed to save website trace (${e.javaClass.simpleName})")
+             }
+         }
+     }
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerSettingViewModel.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerSettingViewModel.kt
+index 1b5b69a7..27f9e1f8 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerSettingViewModel.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerSettingViewModel.kt
+@@ -129,7 +129,7 @@ class AppBlockerSettingViewModel(application: Application) : AndroidViewModel(ap
+         try {
+             dataStoreManager.deleteUnusedWebsiteLists()
+         } catch (e: IOException) {
+-            Log.w("AppBlockerSettings", "Unable to delete unused website lists", e)
++            Log.w("AppBlockerSettings", "Unable to delete unused website lists (${e.javaClass.simpleName})")
+         }
+     }
+ 
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/AntiUninstallBridge.kt b/app/src/main/java/neth/iecal/curbox/utils/AntiUninstallBridge.kt
+index 60df0e34..95b4e6b3 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/AntiUninstallBridge.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/AntiUninstallBridge.kt
+@@ -121,7 +121,7 @@ object AntiUninstallBridge {
+     private fun call(context: Context, method: String, extras: Bundle?): Boolean = try {
+         context.contentResolver.call(BRIDGE_URI, method, null, extras)?.getBoolean(RESULT_OK) == true
+     } catch (e: Exception) {
+-        Log.w(TAG, "Anti uninstall app call $method failed", e)
++        Log.w(TAG, "Anti uninstall app call $method failed (${e.javaClass.simpleName})")
+         false
+     }
+ }
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/LauncherSuspender.kt b/app/src/main/java/neth/iecal/curbox/utils/LauncherSuspender.kt
+index b6e9303f..1af57636 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/LauncherSuspender.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/LauncherSuspender.kt
+@@ -431,7 +431,7 @@ class LauncherSuspender {
+             try {
+                 block()
+             } catch (t: Throwable) {
+-                Log.e(TAG, "Launcher suspension failed", t)
++                Log.e(TAG, "Launcher suspension failed (${t.javaClass.simpleName})")
+                 crashLogger.logNonFatalError(Exception(t))
+             }
+         }
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/ServiceProtectionManager.kt b/app/src/main/java/neth/iecal/curbox/utils/ServiceProtectionManager.kt
+index c1ce5346..16284578 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/ServiceProtectionManager.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/ServiceProtectionManager.kt
+@@ -187,7 +187,7 @@ object ServiceProtectionManager {
+         try {
+             if (!isDeviceOwner(context) && isAdminActive(context)) removeDeviceAdmin(context)
+         } catch (e: Exception) {
+-            Log.w(TAG, "Could not release the old lock", e)
++            Log.w(TAG, "Could not release the old lock (${e.javaClass.simpleName})")
+         }
+     }
+ 
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/TimerNotification.kt b/app/src/main/java/neth/iecal/curbox/utils/TimerNotification.kt
-index 670986d7..9ff4415b 100644
+index cad77783..cc9bab3d 100644
 --- a/app/src/main/java/neth/iecal/curbox/utils/TimerNotification.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/TimerNotification.kt
-@@ -160,7 +160,7 @@ class TimerNotification(
-
+@@ -155,7 +155,7 @@ class TimerNotification(
+ 
              notificationManager.notify(notificationId, notification)
          }.onFailure { exception ->
 -            Log.e(TAG, "Failed to show notification: ${exception.message}", exception)
 +            Log.e(TAG, "Failed to show notification (${exception.javaClass.simpleName})")
          }
      }
+ 
+-- 
+2.43.0
 

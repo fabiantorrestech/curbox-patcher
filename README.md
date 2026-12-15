@@ -1,6 +1,6 @@
 # curbox-patcher
 
-Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with eleven extra patches:
+Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with ten extra patches:
 
 - **Grayscale: Curbox only switches off a grayscale filter it switched on itself.** Filters that you or another app (such as GrayScaler+) turn on are left alone. With no grayscale groups, or all groups disabled, Curbox never changes the grayscale setting.
 - **Firefox: links opened from another app are checked right away.** In stock Curbox, a link opened in Firefox from a text or chat showed its first page unblocked, and the block only came on the first tap inside the page.
@@ -8,13 +8,37 @@ Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid f
 - **Quick browser windows: a blocked browser still opens sign in tabs and web apps.** When an app opens a small browser window (a Custom Tab, for example to sign in to AXS or Facebook) or you open an installed web app, Curbox lets it through. The full browser window stays blocked. Per app group you choose which apps may open these windows: all apps (default), only the ones you pick, or all except the ones you pick.
 - **Linked blocks: a block can use other blocks' hours, and an app group can block all apps except a few.** Give a block "Same hours as Work, Night" and it is on whenever any of those blocks is, and follows them when you change their times. App and keyword (website) blocks can use each other's hours. An app group can also block every app except the ones you allow, or except the apps in groups you pick.
 - **Unlock intent: say what you're opening an app for, and see it on the gentle prompt.** Any unlock type (wait, QR, NFC, typing, math, external) can also ask for your intent (40 characters by default, you pick the number). Your intent then shows on top of the gentle prompt while the unlock lasts, next to the prompt's own message. Gentle prompts can now also target whole app groups (their apps, or all apps NOT in them) and keyword (website) groups, at any time or only during each group's block hours. The warning screen and gentle prompts can show the block's name, usage left today, and when the usage limit and the waits reset.
-- **Overlaps: see which blocks share apps or websites.** A button at the top right of App Pause and Keyword Blocker lists blocks that block the same apps or sites at the same time, which rules differ, whose warning shows first, the shared hours on a weekly strip, and how to fix it.
 - **Privacy: browsing data stays out of diagnostic logs.** Crash logs and Android log messages keep only the error type and where it happened, not error messages, script output, active intents or the websites you visited.
 - **Memory: frequent blocker restarts no longer crash Curbox.** Android keeps every ended blocker service in memory, so many restarts in a row (for example from automation tools that read the screen, like `uiautomator dump`) ran Curbox out of memory. The blocker process now restarts itself after three of them.
 - **UI hider: covers stay up over apps that send few events.** In stock Curbox, a notification or another app's activity could take a UI hider script's covers off a quiet app such as Facebook Lite, and they stayed off until you touched the screen.
 - **Notification filter: only the apps you allow can notify you.** Notifications from every other app are taken away as they arrive and kept in a list you can read any time (for 7 days), like the filter in Minimalist Phone, but without using it as your launcher. Rules per app and per type of notification, sensible defaults (people, time and money apps), a quiet count notification, reminders at times you pick, and optional filtering of apps an app group is blocking.
 
-Unofficial build, not made by the Curbox developers. Supports Curbox **7 and later**. The patches are made against Curbox 7; the builds for Curbox 6 stay under Releases.
+Unofficial build, not made by the Curbox developers. Supports Curbox **8 and later**. The patches are made against Curbox 8; the builds for Curbox 6 and 7 stay under Releases. The overlap viewer is set aside in `patches-later/` until it is rebuilt for Curbox 8 (see below).
+
+## Moving from a Curbox 7 build
+
+Curbox 8 is a big release. Before updating:
+
+1. **Make a backup** in Curbox (Settings, backup). Android can't go back from 8 to 7 without uninstalling, and only a backup brings your settings back then.
+2. **Check the old uninstall lock.** Curbox 8 moved it into its own app, Commitment Lock. If the old lock was on, Curbox 8 itself turns off the lock **and the settings change delay**, and applies every waiting change, on its first start. Set them up again afterwards. If the lock was off, the delay stays as it was.
+3. **Never install official Curbox 8 over this build**, not even for a moment. It drops every patch's settings on its first start: "all apps except" groups block nothing, unlock waits disappear, and so on.
+
+What carries over from a Curbox 7 build to this one, checked on an emulator with a settings file that used every patch: links between blocks (links to former website groups now point at the merged group), "all apps except", quick browser openers, unlock waits, day ends and the emergency password, notification filter rules, gentle prompt groups (website groups folded in), UI hider scripts and the change delay.
+
+## Changes for Curbox 8
+
+Curbox 8 merged website (keyword) groups into app groups, redesigned the warning screen and its editor, and shows one combined warning when several groups block the same app. The patch sections further down were written for Curbox 7; this is what is different now.
+
+- **Unlock waits:** new **When blocks overlap** settings (Reducers > Advanced > Unlock waits). **Take on the harder wait when blocks overlap** (on by default): a group with unlock waits is never treated as an easy group, so its warning leads and easier groups are unlocked along with it. **When two blocks with unlock waits overlap:** **The longer wait** (default), **Both waits** (cooldowns run at the same time, the waits before Proceed add up) or **The shorter wait**. Every group a combined unlock opens counts it, so each group's wait grows and its cooldown starts. A group's waits now start over at the day end **or when its block hours end**, whichever comes first (groups blocked around the clock: day end only). Waits apply to a group's websites too. A running cooldown also holds turning the group off. Checked on an emulator: longer 0:30, both 0:40, shorter 0:10 for waits of 0:30 and 0:10; after one unlock both groups showed a cooldown and their grown waits.
+- **Unlock intent:** groups that had "Wait + also ask for my intent" now use Curbox 8's own intent task (converted on update, same length). The extra intent step stays after a hard challenge (QR, NFC, typing, math, friend, external). The intent now also shows for a group's websites. Gentle prompts target one list of groups (apps and websites), with "All apps NOT in" per group. `{time_left_today}` is now the same as Curbox 8's `{remaining_usage}`.
+- **Linked blocks:** one list of groups, so a website group can follow app group hours and the other way round without a separate list. "All apps except" groups never pause (gray out) apps through Curbox 8's **Pause blocked apps**; the warning screen still blocks them.
+- **Quick browser windows:** the window's opener is read from Android's usage log (task root) where available. A browser whose group lets quick windows through is never paused. Chrome-type web apps count as their own apps, as in Curbox 8: block one by adding it to a group. The web app switch now covers Firefox web apps and home screen shortcuts only.
+- **Firefox:** Curbox 8 finds Firefox's address bar itself now; the patch only adds the two delayed re-reads.
+- **Grayscale:** also covers Curbox 8's accessibility shortcut route and its "undo grayscale when the last group is paused" path.
+- **Privacy:** the parts Curbox 8 already does are dropped; new Curbox 8 log lines with exception messages are scrubbed too.
+- **Notification filter:** "Always filter apps Curbox is blocking" follows Curbox 8's blocker (apps plus websites in a group's usage). Curbox's own new notifications (nudges, recaps, focus sessions) still come through.
+- **Overlap viewer:** set aside. Curbox 8 now picks one warning for overlapping app groups and unlocks easier groups with it, so the viewer's explanations would be wrong. It lives in `patches-later/view-overlaps.patch` and isn't built.
+- **Not yet checked on a phone:** all of the above. Unit tests (409, the 2 that fail also fail on plain Curbox 8) and emulator checks only.
 
 ## Download
 
@@ -245,6 +269,16 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
 
 ## Patching it yourself
 
+**Since Curbox 8 the patches are one stack.** Several depend on each other (the notification filter and unlock intent use linked blocks; the memory fix saves the notification filter's state; unlock intent uses unlock waits). The `curbox-8` branch in the `curbox-android` checkout holds tag `8` plus one commit per patch, in file name order. To change a patch, edit its commit on that branch (`git rebase -i 8`), build with `./gradlew assembleFdroidDebug testFdroidDebugUnitTest`, then export every commit again in order:
+
+```bash
+cd ../curbox-android
+names=(firefox-url-rescan grayscale linked-blocks notification-filter privacy-logs quick-browser service-leak ui-hider-watch unlock-gap unlock-intent)
+i=0; for c in $(git rev-list --reverse 8..curbox-8); do git format-patch -1 "$c" --stdout > "../curbox-patcher/patches/${names[$i]}.patch"; i=$((i+1)); done
+```
+
+`scripts/refresh-patch.sh` below still works for a patch that doesn't depend on the others (grayscale, Firefox, privacy, UI hider).
+
 ### Usually: nothing
 
 A new Curbox release, or a pushed patch change, is built the next morning. Obtainium notifies you, and the hub link updates on its own.
@@ -427,7 +461,7 @@ patches/service-leak.patch         the memory fix, from curbox-android branch pa
 patches/unlock-gap.patch           the unlock waits patch, from curbox-android branch patch/unlock-gap
 patches/unlock-intent.patch        the unlock intent patch, from curbox-android branch patch/unlock-intent
 patches/ui-hider-watch.patch       the UI hider fix, from curbox-android branch patch/ui-hider-watch
-patches/view-overlaps.patch        the overlap viewer, from curbox-android branch patch/view-overlaps
+patches-later/view-overlaps.patch  the overlap viewer (Curbox 7 version, not built), from curbox-android branch patch/view-overlaps
 scripts/refresh-patch.sh           moves one patch onto a new Curbox release and re-exports it
 doc/adr/                           decision records (why a patch is shaped the way it is)
 ```

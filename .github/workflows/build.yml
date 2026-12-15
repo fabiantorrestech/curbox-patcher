@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: 'Curbox release to patch (7 or later), or "latest"'
+        description: 'Curbox release to patch (8 or later), or "latest"'
         required: true
         default: latest
       force:
@@ -25,7 +25,7 @@ concurrency:
 env:
   UPSTREAM: curbox-app/curbox-android
   # The patches are made against Curbox 7; the 6 builds stay under Releases.
-  MIN_RELEASE: 7
+  MIN_RELEASE: 8
   HUB: fabiantorrestech/android-apps
   HUB_KEY: PERSONAL
   # The hub's rolling release, and the title prefix that records which build it holds.
@@ -92,7 +92,7 @@ jobs:
           # A build is the newest one (Latest here, a full release, and sent to the hub) unless
           # this repo already has a full release for a newer Curbox, so a rebuild of an older
           # Curbox never replaces a newer build in update apps. (Curbox 6 can no longer be
-          # rebuilt at all: MIN_RELEASE is 7 and the patches are made against 7.)
+          # rebuilt at all: MIN_RELEASE is 8 and the patches are made against 8.)
           # The listing runs on its own so a failing gh call stops the step instead of
           # silently counting as "nothing newer".
           OWN_RELEASES="$(gh release list -R "$GITHUB_REPOSITORY" --limit 1000 \
@@ -339,9 +339,9 @@ jobs:
           title="$HUB_NAME $OUT"
           if [ "$COPIED" = "true" ]; then
             # Retry path: this run built nothing, it copied the APK of an existing release.
-            notes="Curbox $UPSTREAM_TAG with the grayscale, Firefox, linked blocks, notification filter, privacy, quick browser windows, memory, unlock waits and unlock intent patches. Copied from ${GITHUB_REPOSITORY} release $OUT (published $PUBLISHED_AT) on $(date -u '+%Y-%m-%d %H:%M') UTC."
+            notes="Curbox $UPSTREAM_TAG with the grayscale, Firefox, linked blocks, notification filter, privacy, quick browser windows, memory, UI hider, unlock waits and unlock intent patches. Copied from ${GITHUB_REPOSITORY} release $OUT (published $PUBLISHED_AT) on $(date -u '+%Y-%m-%d %H:%M') UTC."
           else
-            notes="Built by CI from ${GITHUB_REPOSITORY}@${GITHUB_SHA::7}: Curbox $UPSTREAM_TAG with the grayscale, Firefox, linked blocks, notification filter, privacy, quick browser windows, memory, unlock waits and unlock intent patches, on $(date -u '+%Y-%m-%d %H:%M') UTC."
+            notes="Built by CI from ${GITHUB_REPOSITORY}@${GITHUB_SHA::7}: Curbox $UPSTREAM_TAG with the grayscale, Firefox, linked blocks, notification filter, privacy, quick browser windows, memory, UI hider, unlock waits and unlock intent patches, on $(date -u '+%Y-%m-%d %H:%M') UTC."
           fi
           # The title is set last, so it only names this build once the APK is in place.
           if gh release view "$HUB_RELEASE" --repo "$HUB" > /dev/null 2>&1; then

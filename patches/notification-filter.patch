@@ -1,28 +1,41 @@
-From 9b6e109a08771401c3838c58c0f8756061d89a6b Mon Sep 17 00:00:00 2001
+From 0892fdc46b36c1af5347c51bdaa05799718992d1 Mon Sep 17 00:00:00 2001
 From: fab <46858378+fabiantorrestech@users.noreply.github.com>
-Date: Sun, 29 Nov 2026 21:03:21 -0600
+Date: Tue, 15 Dec 2026 01:01:48 -0600
 Subject: [PATCH] feat(notifications): notification filter that keeps a list of
  filtered notifications
 
 A second mode for Scheduled Notifications. Only allowed apps can notify; every
 other app's notifications are removed as they arrive and kept in a list for 7
-days. Rules per app and per notification channel, defaults for people, time and
-money apps, a silent count notification, tap an entry to open it, optional
-filtering of apps an app group is blocking (with apps or channels that still
-notify), optional ongoing filtering, and reminders per weekday.
+days. Rules per app and per notification channel, keywords, defaults for
+people, time and money apps, a silent count notification, tap an entry to open
+it, a persistent section for ongoing notifications, optional filtering of apps
+an app group is blocking (with apps or channels that still notify), optional
+ongoing filtering, and reminders per weekday.
 
 Counts per app, channel and day (counts only) are kept 30 days and can be
 exported as CSV.
 
-Settings live in ScheduledNotificationsConfig.filter, so the settings change
-delay already covers them. Filtered entries and counts use their own small Room
-database so AppDatabase never changes version.
+"Always filter apps Curbox is blocking" follows Curbox 8's app blocker: groups
+are read through LaunchableApps.effectiveGroups (linked hours resolved, "all
+apps except" groups expanded), and a group blocks an app while it is on, its
+schedule is on, it is not unlocked, and it either blocks on each open or its
+limit is used up, counting its apps plus its websites like the app blocker
+does. Curbox's own notifications (nudges, recaps, focus sessions, timers) are
+never treated as blocked and still come through by default.
+
+Settings live in ScheduledNotificationsConfig.filter, with the same field
+names as before, so the settings change delay already covers them: turning the
+filter off, allowing more apps, rules or keywords that let more through,
+turning a toggle off, or letting more through while blocked all wait. The
+waiting change text lists these changes. Filtered entries and counts use their
+own small Room database, notification_filter.db, so AppDatabase never changes
+version. Curbox's "clear usage history" and its backups do not include it.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01AeXNKkPs4fgdqfFcoLEVJH
 ---
  app/src/main/AndroidManifest.xml              |  20 +
  .../curbox/blockers/NotificationFilter.kt     | 680 ++++++++++++++++++
+ .../blockers/NotificationFilterBlockedNow.kt  |  76 ++
  .../blockers/NotificationFilterRules.kt       |  89 +++
  .../NotificationFilterDatabase.kt             | 182 +++++
  .../data/models/NotificationFilterConfig.kt   |  94 +++
@@ -37,11 +50,14 @@ Claude-Session: https://claude.ai/code/session_01AeXNKkPs4fgdqfFcoLEVJH
  .../NotificationAppTypesFragment.kt           | 154 ++++
  .../NotificationAppsFragment.kt               | 183 +++++
  .../NotificationChannelsFragment.kt           | 151 ++++
- .../NotificationFilterSettingsFragment.kt     | 229 ++++++
+ .../NotificationFilterSettingsFragment.kt     | 224 ++++++
  .../NotificationFilterViewModel.kt            | 254 +++++++
+ .../NotificationFilterWaitingText.kt          |  71 ++
  .../NotificationTypeDialog.kt                 | 193 +++++
  .../ScheduledNotificationsViewModel.kt        |   4 +-
+ .../curbox/ui/views/WaitingChangeText.kt      |   2 +
  .../curbox/utils/RestrictionComparator.kt     |  10 +-
+ .../neth/iecal/curbox/utils/WaitingChange.kt  |   3 +-
  app/src/main/res/drawable/bg_nf_pill.xml      |   5 +
  .../res/drawable/ic_notification_filter.xml   |   9 +
  .../layout/activity_notification_filter.xml   |  12 +
@@ -61,11 +77,15 @@ Claude-Session: https://claude.ai/code/session_01AeXNKkPs4fgdqfFcoLEVJH
  .../res/menu/menu_notification_channels.xml   |   8 +
  .../colors_notification_filter.xml            |   6 +
  .../res/values/colors_notification_filter.xml |   6 +
- .../values/strings_notification_filter.xml    | 125 ++++
+ .../values/strings_notification_filter.xml    | 140 ++++
  app/src/main/res/xml/backup_rules.xml         |  14 +
  app/src/main/res/xml/full_backup_rules.xml    |   7 +
- 43 files changed, 4212 insertions(+), 3 deletions(-)
+ .../NotificationFilterBlockedNowTest.kt       | 162 +++++
+ .../blockers/NotificationFilterRulesTest.kt   | 221 ++++++
+ .../models/NotificationFilterConfigTest.kt    |  64 ++
+ 50 files changed, 4820 insertions(+), 4 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/NotificationFilterBlockedNow.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/NotificationFilterRules.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/data/db/notificationfilter/NotificationFilterDatabase.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/data/models/NotificationFilterConfig.kt
@@ -79,6 +99,7 @@ Claude-Session: https://claude.ai/code/session_01AeXNKkPs4fgdqfFcoLEVJH
  create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationChannelsFragment.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationFilterSettingsFragment.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationFilterViewModel.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationFilterWaitingText.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationTypeDialog.kt
  create mode 100644 app/src/main/res/drawable/bg_nf_pill.xml
  create mode 100644 app/src/main/res/drawable/ic_notification_filter.xml
@@ -101,21 +122,24 @@ Claude-Session: https://claude.ai/code/session_01AeXNKkPs4fgdqfFcoLEVJH
  create mode 100644 app/src/main/res/values/strings_notification_filter.xml
  create mode 100644 app/src/main/res/xml/backup_rules.xml
  create mode 100644 app/src/main/res/xml/full_backup_rules.xml
+ create mode 100644 app/src/test/java/neth/iecal/curbox/blockers/NotificationFilterBlockedNowTest.kt
+ create mode 100644 app/src/test/java/neth/iecal/curbox/blockers/NotificationFilterRulesTest.kt
+ create mode 100644 app/src/test/java/neth/iecal/curbox/data/models/NotificationFilterConfigTest.kt
 
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index b24a58c8..cfb71ef1 100644
+index 98c8f338..dab898d4 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
-@@ -26,6 +26,8 @@
+@@ -52,6 +52,8 @@
      <application
          android:name=".Curbox"
          android:allowBackup="true"
 +        android:dataExtractionRules="@xml/backup_rules"
 +        android:fullBackupContent="@xml/full_backup_rules"
          android:hardwareAccelerated="true"
-         android:icon="@drawable/logo"
+         android:icon="@mipmap/ic_launcher"
          android:label="@string/app_name"
-@@ -151,6 +153,24 @@
+@@ -188,6 +190,24 @@
              android:exported="false"
              android:permission="android.permission.BIND_JOB_SERVICE" />
  
@@ -142,7 +166,7 @@ index b24a58c8..cfb71ef1 100644
              android:exported="false"
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt b/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt
 new file mode 100644
-index 00000000..05f4f309
+index 00000000..65b272d0
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt
 @@ -0,0 +1,680 @@
@@ -188,10 +212,11 @@ index 00000000..05f4f309
 +import neth.iecal.curbox.data.models.upgradeLegacyAppGroupConfigs
 +import neth.iecal.curbox.receivers.NotificationFilterReminders
 +import neth.iecal.curbox.ui.activity.NotificationFilterActivity
++import neth.iecal.curbox.utils.GroupUsage
 +import neth.iecal.curbox.utils.LaunchableApps
 +import neth.iecal.curbox.utils.LinkedBlocksResolver
 +import neth.iecal.curbox.utils.UsageStatsHelper
-+import neth.iecal.curbox.utils.activeWindow
++import neth.iecal.curbox.utils.WebsiteLists
 +import java.text.SimpleDateFormat
 +import java.util.Date
 +import java.util.Locale
@@ -274,10 +299,10 @@ index 00000000..05f4f309
 +
 +    private var config = NotificationFilterConfig()
 +    private var appGroups: List<AppGroup> = emptyList()
-+    /** The apps each group really blocks, "all apps except" groups included. */
-+    private var groupPackages: Map<String, Set<String>> = emptyMap()
-+    private var groupPackagesAtMs = 0L
-+    private var groupPackagesJob: Job? = null
++    /** The groups the app blocker enforces, with the apps each really blocks. */
++    private var blockingGroups: List<NotificationFilterBlockedNow.BlockingGroup> = emptyList()
++    private var blockingGroupsAtMs = 0L
++    private var blockingGroupsJob: Job? = null
 +    private var isConnected = false
 +    private var hasSettings = false
 +    private var isHoldActive = false
@@ -328,15 +353,11 @@ index 00000000..05f4f309
 +        isHoldActive = settings.scheduledNotificationsConfig.isActive
 +        // Settings are written often (for example the blocker's heartbeat), so only drop the
 +        // usage cache when the app groups really changed.
-+        // Linked blocks use their sources' hours, as the app blocker sees them
-+        val newGroups = LinkedBlocksResolver.resolve(
-+            settings.blockedAppGroups,
-+            settings.keywordBlockerConfig.keywordGroups
-+        ).first.upgradeLegacyAppGroupConfigs()
++        val newGroups = settings.blockedAppGroups.upgradeLegacyAppGroupConfigs()
 +        if (newGroups != appGroups) {
 +            appGroups = newGroups
 +            usageExhaustedCache.clear()
-+            refreshGroupPackages()
++            refreshBlockingGroups()
 +        }
 +        if (!changed) return
 +        NotificationFilterReminders.schedule(service, newConfig)
@@ -347,35 +368,27 @@ index 00000000..05f4f309
 +    }
 +
 +    /**
-+     * Works out each group's apps the way the app blocker does. "All apps except" groups need the
-+     * launchable apps, a package manager call, so this runs in the background.
++     * Works out the groups the way the app blocker loads them (LaunchableApps.effectiveGroups).
++     * "All apps except" groups need the launchable apps, a package manager call, so they are
++     * read in the background and keep their last apps until then.
 +     */
-+    private fun refreshGroupPackages() {
++    private fun refreshBlockingGroups() {
 +        val groups = appGroups
-+        groupPackages = groups.associate { group ->
-+            group.id to if (group.allAppsExcept.enabled) {
-+                groupPackages[group.id].orEmpty()
-+            } else {
-+                group.selectedPackages.map(String::trim).toSet()
-+            }
++        blockingGroupsAtMs = System.currentTimeMillis()
++        if (groups.none { it.allAppsExcept.enabled }) {
++            // No package manager call without "all apps except" groups.
++            blockingGroups = NotificationFilterBlockedNow.blockingGroups(LaunchableApps.effectiveGroups(service, groups))
++            return
 +        }
-+        groupPackagesAtMs = System.currentTimeMillis()
-+        if (groups.none { it.allAppsExcept.enabled }) return
-+        groupPackagesJob?.cancel()
-+        groupPackagesJob = scope.launch {
++        blockingGroups = NotificationFilterBlockedNow.provisionalGroups(LinkedBlocksResolver.resolve(groups), blockingGroups)
++        blockingGroupsJob?.cancel()
++        blockingGroupsJob = scope.launch {
 +            try {
 +                val resolved = withContext(Dispatchers.IO) {
-+                    val blockable = LaunchableApps.blockable(service)
-+                    groups.associate { group ->
-+                        group.id to if (group.allAppsExcept.enabled) {
-+                            blockable - LinkedBlocksResolver.allowedPackages(group, groups)
-+                        } else {
-+                            group.selectedPackages.map(String::trim).toSet()
-+                        }
-+                    }
++                    NotificationFilterBlockedNow.blockingGroups(LaunchableApps.effectiveGroups(service, groups))
 +                }
 +                if (groups != appGroups) return@launch
-+                groupPackages = resolved
++                blockingGroups = resolved
 +                usageExhaustedCache.clear()
 +                if (isConnected) filterShowing()
 +            } catch (e: CancellationException) {
@@ -386,9 +399,14 @@ index 00000000..05f4f309
 +        }
 +    }
 +
-+    private fun packagesOf(group: AppGroup): Set<String> {
-+        if (System.currentTimeMillis() - groupPackagesAtMs > BLOCKED_APPS_REFRESH_MS) refreshGroupPackages()
-+        return groupPackages[group.id] ?: group.selectedPackages.map(String::trim).toSet()
++    /** The groups to check now. Apps installed since the last read join "all apps except" groups. */
++    private fun currentBlockingGroups(): List<NotificationFilterBlockedNow.BlockingGroup> {
++        if (System.currentTimeMillis() - blockingGroupsAtMs > BLOCKED_APPS_REFRESH_MS &&
++            appGroups.any { it.allAppsExcept.enabled }
++        ) {
++            refreshBlockingGroups()
++        }
++        return blockingGroups
 +    }
 +
 +    fun onConnected() {
@@ -606,20 +624,21 @@ index 00000000..05f4f309
 +    }
 +
 +    /**
-+     * Blocked means an active app group holds this app right now and it is not unlocked: its
-+     * schedule is on and either the warning shows on each open or the usage limit is used up.
++     * Blocked means an app group blocks this app right now, as the app blocker decides it: the
++     * group is on, its schedule is on, it is not unlocked, and either the warning shows on each
++     * open or its usage limit (apps plus websites) is used up. Curbox itself is never blocked.
 +     */
 +    private fun isBlockedNow(sbn: StatusBarNotification): Boolean {
++        if (sbn.packageName == service.packageName) return false
 +        val now = System.currentTimeMillis()
-+        for (group in appGroups) {
-+            if (!group.isActive || sbn.packageName !in packagesOf(group)) continue
-+            val groupConfig = group.config ?: continue
-+            if (appBlockerPrefs.getLong("cooldown_${group.id}", 0L) > now) continue
-+            val window = groupConfig.schedule.activeWindow(now) ?: continue
-+            if (group.warningScreenConfig.isOnOpenConfig) return true
-+            if (isUsageUsedUp(group, window.startMs, minOf(now, window.endMs))) return true
-+        }
-+        return false
++        return NotificationFilterBlockedNow.isBlocked(
++            sbn.packageName,
++            currentBlockingGroups(),
++            now,
++            // Written by AppBlocker in this same process, so reads see its latest unlocks.
++            unlockEndMs = { groupId -> appBlockerPrefs.getLong("cooldown_$groupId", 0L) },
++            isUsageUsedUp = { group, window -> isUsageUsedUp(group, window.startMs, minOf(now, window.endMs)) }
++        )
 +    }
 +
 +    /**
@@ -627,21 +646,26 @@ index 00000000..05f4f309
 +     * "not used up" for now; the read runs in the background and filters the notification
 +     * afterwards if the limit turns out to be used up.
 +     */
-+    private fun isUsageUsedUp(group: AppGroup, startMs: Long, endMs: Long): Boolean {
++    private fun isUsageUsedUp(group: NotificationFilterBlockedNow.BlockingGroup, startMs: Long, endMs: Long): Boolean {
 +        val now = System.currentTimeMillis()
 +        usageExhaustedCache[group.id]?.let { (atMs, usedUp) ->
 +            if (now - atMs < USAGE_CACHE_MS) return usedUp
 +        }
 +        usageExhaustedCache[group.id] = now to false
++        val usage = group.group.config?.usage ?: return false
 +        scope.launch {
 +            try {
 +                val usedMs = withContext(Dispatchers.IO) {
-+                    usageStats.getForegroundUsageBetween(packagesOf(group), startMs, endMs)
++                    GroupUsage.between(
++                        service,
++                        usageStats,
++                        group.packages,
++                        WebsiteLists.compile(service, group.group),
++                        startMs,
++                        endMs
++                    )
 +                }
-+                val usage = group.config?.usage ?: return@launch
-+                val dayIndex = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK) - 1
-+                val limitMinutes = if (usage.isDailyUniform) usage.uniformLimit else usage.dailyLimits.getOrElse(dayIndex) { 0L }
-+                val usedUp = usedMs >= limitMinutes * 60_000L
++                val usedUp = usedMs >= NotificationFilterBlockedNow.usageLimitMs(usage, now)
 +                usageExhaustedCache[group.id] = System.currentTimeMillis() to usedUp
 +                // Notifications that came in while the read ran saw "not used up", so check
 +                // everything showing again, not just the one that started the read.
@@ -824,6 +848,88 @@ index 00000000..05f4f309
 +            .setPriority(NotificationCompat.PRIORITY_LOW)
 +            .build()
 +        notificationManager.notify(COUNT_NOTIFICATION_ID, notification)
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilterBlockedNow.kt b/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilterBlockedNow.kt
+new file mode 100644
+index 00000000..4251d20e
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilterBlockedNow.kt
+@@ -0,0 +1,76 @@
++package neth.iecal.curbox.blockers
++
++import neth.iecal.curbox.data.models.AppGroup
++import neth.iecal.curbox.data.models.AppUsageConfig
++import neth.iecal.curbox.utils.ActiveTimeGroupWindow
++import neth.iecal.curbox.utils.activeWindow
++import java.util.Calendar
++
++/**
++ * "Always filter apps Curbox is blocking": tells whether an app group blocks an app right now,
++ * the way [AppBlocker] decides it. Free of Android code; [NotificationFilter] supplies the unlocks
++ * and the usage.
++ */
++object NotificationFilterBlockedNow {
++
++    /** A group the app blocker loads, with the apps it really blocks. */
++    data class BlockingGroup(val group: AppGroup, val packages: Set<String>) {
++        val id: String get() = group.id
++    }
++
++    /**
++     * The groups the app blocker enforces, from groups with linked hours resolved and "all apps
++     * except" groups expanded (LaunchableApps.effectiveGroups). Like the app blocker it skips
++     * groups that are off (also while temporarily disabled), have no schedule and limit yet, or
++     * hold only websites.
++     */
++    fun blockingGroups(effectiveGroups: List<AppGroup>): List<BlockingGroup> =
++        effectiveGroups.mapNotNull { group ->
++            if (!group.isActive || group.config == null) return@mapNotNull null
++            val packages = group.selectedPackages.map(String::trim).filter(String::isNotEmpty).toSet()
++            if (packages.isEmpty()) null else BlockingGroup(group, packages)
++        }
++
++    /**
++     * For use until the apps of "all apps except" groups are read again (a package manager call):
++     * [resolvedGroups] have linked hours resolved, and each "all apps except" group keeps the apps
++     * it blocked in [previous], or none. Its own list holds the apps it allows, so it is never used.
++     */
++    fun provisionalGroups(resolvedGroups: List<AppGroup>, previous: List<BlockingGroup>): List<BlockingGroup> {
++        val previousById = previous.associateBy { it.id }
++        return blockingGroups(
++            resolvedGroups.map { group ->
++                if (!group.allAppsExcept.enabled) group
++                else group.copy(selectedPackages = previousById[group.id]?.packages?.sorted().orEmpty())
++            }
++        )
++    }
++
++    /** True when any group blocks [packageName] at [nowMs]. */
++    fun isBlocked(
++        packageName: String,
++        groups: List<BlockingGroup>,
++        nowMs: Long,
++        /** When the user's unlock of a group ends (0 when it is not unlocked). */
++        unlockEndMs: (groupId: String) -> Long,
++        /** Whether the group's apps and websites used up its limit in the window so far. */
++        isUsageUsedUp: (BlockingGroup, ActiveTimeGroupWindow) -> Boolean
++    ): Boolean = groups.any { group ->
++        if (packageName !in group.packages) return@any false
++        if (unlockEndMs(group.id) > nowMs) return@any false
++        val config = group.group.config ?: return@any false
++        val window = config.schedule.activeWindow(nowMs) ?: return@any false
++        group.group.warningScreenConfig.isOnOpenConfig || isUsageUsedUp(group, window)
++    }
++
++    /** The group's limit for the day of [nowMs], as the app blocker reads it. */
++    fun usageLimitMs(usage: AppUsageConfig, nowMs: Long): Long {
++        val minutes = if (usage.isDailyUniform) {
++            usage.uniformLimit
++        } else {
++            val day = Calendar.getInstance().apply { timeInMillis = nowMs }.get(Calendar.DAY_OF_WEEK) - 1
++            usage.dailyLimits.getOrElse(day) { 0L }
++        }
++        return minutes * 60_000L
 +    }
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilterRules.kt b/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilterRules.kt
@@ -1716,7 +1822,7 @@ index 00000000..ca2618fa
 +    }
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/ReducersFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/ReducersFragment.kt
-index 407b9099..2d06384a 100644
+index 8d075c0b..8cf378ba 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/ReducersFragment.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/ReducersFragment.kt
 @@ -103,6 +103,15 @@ class ReducersFragment : Fragment() {
@@ -2593,15 +2699,14 @@ index 00000000..97238a94
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationFilterSettingsFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationFilterSettingsFragment.kt
 new file mode 100644
-index 00000000..8dc5aefe
+index 00000000..9402d0ed
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationFilterSettingsFragment.kt
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,224 @@
 +package neth.iecal.curbox.ui.fragments.main.reducers.anti_stimulants.notification_filter
 +
 +import android.content.Intent
 +import android.os.Bundle
-+import android.provider.Settings
 +import android.view.Gravity
 +import android.view.LayoutInflater
 +import android.view.View
@@ -2611,7 +2716,6 @@ index 00000000..8dc5aefe
 +import android.widget.Toast
 +import androidx.activity.result.contract.ActivityResultContracts
 +import androidx.appcompat.app.AppCompatActivity
-+import androidx.core.app.NotificationManagerCompat
 +import androidx.core.view.isVisible
 +import androidx.fragment.app.Fragment
 +import androidx.fragment.app.activityViewModels
@@ -2795,7 +2899,7 @@ index 00000000..8dc5aefe
 +    }
 +
 +    private fun hasNotificationAccess(): Boolean =
-+        requireContext().packageName in NotificationManagerCompat.getEnabledListenerPackages(requireContext())
++        neth.iecal.curbox.utils.SystemPermission.NOTIFICATION_ACCESS.isGranted(requireContext())
 +
 +    private fun askForNotificationAccess() {
 +        MaterialAlertDialogBuilder(requireContext())
@@ -2806,12 +2910,9 @@ index 00000000..8dc5aefe
 +            .show()
 +    }
 +
++    /** Opens Curbox's own notification access page where Android has one. */
 +    private fun openNotificationAccessSettings() {
-+        try {
-+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-+        } catch (e: Exception) {
-+            startActivity(Intent(Settings.ACTION_SETTINGS))
-+        }
++        neth.iecal.curbox.utils.SystemPermission.NOTIFICATION_ACCESS.open(requireContext())
 +    }
 +
 +    private fun updateAccessCard() {
@@ -3086,6 +3187,83 @@ index 00000000..b2d00886
 +    private fun List<List<Int>>.withDay(weekday: Int, times: List<Int>): List<List<Int>> =
 +        List(7) { day -> if (day == weekday) times else getOrNull(day).orEmpty() }
 +}
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationFilterWaitingText.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationFilterWaitingText.kt
+new file mode 100644
+index 00000000..94f063ea
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationFilterWaitingText.kt
+@@ -0,0 +1,71 @@
++package neth.iecal.curbox.ui.fragments.main.reducers.anti_stimulants.notification_filter
++
++import android.content.Context
++import neth.iecal.curbox.R
++import neth.iecal.curbox.data.models.NotificationChannelRule
++import neth.iecal.curbox.data.models.NotificationFilterConfig
++import neth.iecal.curbox.data.models.NotificationKeywordRule
++
++private const val MAX_NAMES = 5
++
++/**
++ * Lines for a waiting change to the notification filter, in the style of WaitingChangeText.
++ * The filter lives inside the Scheduled Notifications setting, so its changes wait with it.
++ */
++fun Context.notificationFilterWaitingLines(
++    before: NotificationFilterConfig,
++    after: NotificationFilterConfig,
++    appLabel: (String) -> String
++): List<String> = buildList {
++    fun onOff(isOn: Boolean) = getString(if (isOn) R.string.waiting_on else R.string.waiting_off)
++    fun toggle(label: Int, old: Boolean, new: Boolean) {
++        if (old != new) add(getString(R.string.waiting_value_change, getString(label), onOff(old), onOff(new)))
++    }
++    fun names(label: Int, items: List<String>) {
++        if (items.isEmpty()) return
++        val shown = items.take(MAX_NAMES).joinToString(", ")
++        val rest = items.size - MAX_NAMES
++        add(getString(label, if (rest > 0) getString(R.string.waiting_and_more, shown, rest) else shown))
++    }
++    fun <T> changes(old: Collection<T>, new: Collection<T>, removed: Int, added: Int, nameOf: (T) -> String) {
++        names(removed, (old - new.toSet()).map(nameOf).distinct())
++        names(added, (new - old.toSet()).map(nameOf).distinct())
++    }
++    // Entries are "pkg" or "pkg|channel".
++    fun entryName(entry: String): String {
++        val packageName = entry.substringBefore('|')
++        val channelId = entry.substringAfter('|', "")
++        return if (channelId.isEmpty()) appLabel(packageName) else "${appLabel(packageName)} ($channelId)"
++    }
++    fun ruleName(rule: NotificationChannelRule) =
++        "${appLabel(rule.packageName)} (${rule.channelName.ifBlank { rule.channelId }})"
++    fun keywords(config: NotificationFilterConfig, pick: (NotificationKeywordRule) -> List<String>) =
++        config.keywordRules.flatMap { rule ->
++            val where = if (rule.channelId.isEmpty()) appLabel(rule.packageName)
++            else "${appLabel(rule.packageName)} (${rule.channelId})"
++            pick(rule).map { "\"${it.trim()}\" ($where)" }
++        }
++    // Rules are compared without their display name's capitals, like the change delay does.
++    fun rules(config: NotificationFilterConfig, allow: Boolean) =
++        config.channelRules.filter { it.allow == allow }.map { it.copy(channelName = it.channelName.lowercase()) }
++
++    toggle(R.string.nf_settings_title, before.isActive, after.isActive)
++    changes(before.allowedApps, after.allowedApps, R.string.nf_waiting_allowed_removed, R.string.nf_waiting_allowed_added, appLabel)
++    changes(rules(before, true), rules(after, true), R.string.nf_waiting_allow_rules_removed, R.string.nf_waiting_allow_rules_added, ::ruleName)
++    changes(rules(before, false), rules(after, false), R.string.nf_waiting_filter_rules_removed, R.string.nf_waiting_filter_rules_added, ::ruleName)
++    changes(
++        keywords(before) { it.allowKeywords }, keywords(after) { it.allowKeywords },
++        R.string.nf_waiting_allow_words_removed, R.string.nf_waiting_allow_words_added
++    ) { it }
++    changes(
++        keywords(before) { it.filterKeywords }, keywords(after) { it.filterKeywords },
++        R.string.nf_waiting_filter_words_removed, R.string.nf_waiting_filter_words_added
++    ) { it }
++    toggle(R.string.nf_hide_ongoing, before.hideOngoing, after.hideOngoing)
++    toggle(R.string.nf_filter_blocked, before.filterBlockedApps, after.filterBlockedApps)
++    changes(
++        before.blockedAllowThrough, after.blockedAllowThrough,
++        R.string.nf_waiting_while_blocked_removed, R.string.nf_waiting_while_blocked_added, ::entryName
++    )
++    if (before.reminderMinutesByWeekday != after.reminderMinutesByWeekday) add(getString(R.string.nf_waiting_reminders))
++}
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationTypeDialog.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/notification_filter/NotificationTypeDialog.kt
 new file mode 100644
 index 00000000..4e1fbf93
@@ -3286,10 +3464,10 @@ index 00000000..4e1fbf93
 +    }
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/scheduled_notifications/ScheduledNotificationsViewModel.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/scheduled_notifications/ScheduledNotificationsViewModel.kt
-index 71fd6a37..69572346 100644
+index 8405a3aa..34117792 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/scheduled_notifications/ScheduledNotificationsViewModel.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/anti_stimulants/scheduled_notifications/ScheduledNotificationsViewModel.kt
-@@ -28,7 +28,9 @@ class ScheduledNotificationsViewModel(application: Application) : AndroidViewMod
+@@ -36,7 +36,9 @@ class ScheduledNotificationsViewModel(application: Application) : AndroidViewMod
  
      fun updateIsActive(isActive: Boolean) {
          val current = _configState.value
@@ -3300,11 +3478,31 @@ index 71fd6a37..69572346 100644
      }
  
      fun updateAllowedApps(allowedApps: List<String>) {
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/views/WaitingChangeText.kt b/app/src/main/java/neth/iecal/curbox/ui/views/WaitingChangeText.kt
+index 4247f254..5fecc32a 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/views/WaitingChangeText.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/views/WaitingChangeText.kt
+@@ -23,6 +23,7 @@ import neth.iecal.curbox.data.models.UiHiderScript
+ import neth.iecal.curbox.data.models.WebsiteListRef
+ import neth.iecal.curbox.data.models.upgradeLegacyConfig
+ import neth.iecal.curbox.hardcoded.allScripts
++import neth.iecal.curbox.ui.fragments.main.reducers.anti_stimulants.notification_filter.notificationFilterWaitingLines
+ import neth.iecal.curbox.ui.fragments.main.reducers.blockertools.appBlocker.linkedBlocksWaitingLines
+ import neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.WarningUnlockSelectionMapper
+ import neth.iecal.curbox.ui.fragments.main.reducers.blockertools.shared.createWarningChallengeOptions
+@@ -187,6 +188,7 @@ class WaitingChangeText(private val context: Context) {
+         addNames(R.string.waiting_times_removed, times(old.deliveryMinutes - new.deliveryMinutes.toSet()))
+         addNames(R.string.waiting_times_added, times(new.deliveryMinutes - old.deliveryMinutes.toSet()))
+         addExceptions(old.allowedApps, new.allowedApps)
++        addAll(context.notificationFilterWaitingLines(old.filter, new.filter, ::appLabel))
+     }
+ 
+     private fun uiHider(old: UiHiderConfig, new: UiHiderConfig): List<String> = buildList {
 diff --git a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-index 472048d8..6169001f 100755
+index 21abff6b..c304d459 100755
 --- a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
 +++ b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
-@@ -268,10 +268,18 @@ object RestrictionComparator {
+@@ -318,10 +318,18 @@ object RestrictionComparator {
              new.breakMinutes >= old.breakMinutes
      }
  
@@ -3324,6 +3522,20 @@ index 472048d8..6169001f 100755
      ): Boolean {
          if (!old.isActive || old.deliveryMinutes.isEmpty()) return true
          return new.isActive &&
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/WaitingChange.kt b/app/src/main/java/neth/iecal/curbox/utils/WaitingChange.kt
+index 77834342..0606024c 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/WaitingChange.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/WaitingChange.kt
+@@ -84,7 +84,8 @@ class LiveAndRequested(val live: Settings, val requested: Settings, val isLocked
+         GatedSettingsField.REEL_COUNTER -> isReelCounterOn
+         GatedSettingsField.MINDFUL_MESSAGES -> mindfulMessageConfig.isActive
+         GatedSettingsField.SIP_STRETCH -> sipStretchConfig.isActive
+-        GatedSettingsField.SCHEDULED_NOTIFICATIONS -> scheduledNotificationsConfig.isActive
++        // Either mode: holding until set times, or the notification filter.
++        GatedSettingsField.SCHEDULED_NOTIFICATIONS -> scheduledNotificationsConfig.run { isActive || filter.isActive }
+         GatedSettingsField.UI_HIDER -> uiHiderConfig.isActive
+         GatedSettingsField.APP_USAGE_TRACKING -> isAppUsageTrackingEnabled
+         GatedSettingsField.WEBSITE_USAGE_TRACKING -> isWebsiteUsageTrackingEnabled
 diff --git a/app/src/main/res/drawable/bg_nf_pill.xml b/app/src/main/res/drawable/bg_nf_pill.xml
 new file mode 100644
 index 00000000..afac15f9
@@ -4063,10 +4275,10 @@ index 00000000..82c14761
 +    </androidx.core.widget.NestedScrollView>
 +</androidx.coordinatorlayout.widget.CoordinatorLayout>
 diff --git a/app/src/main/res/layout/fragment_reducers.xml b/app/src/main/res/layout/fragment_reducers.xml
-index f41641d9..161fed61 100644
+index a8f1e935..0f169017 100644
 --- a/app/src/main/res/layout/fragment_reducers.xml
 +++ b/app/src/main/res/layout/fragment_reducers.xml
-@@ -489,6 +489,70 @@
+@@ -368,6 +368,70 @@
              </LinearLayout>
          </com.google.android.material.card.MaterialCardView>
  
@@ -4135,7 +4347,7 @@ index f41641d9..161fed61 100644
 +        </com.google.android.material.card.MaterialCardView>
 +
          <com.google.android.material.card.MaterialCardView
-             android:id="@+id/card_urge_surf"
+             android:id="@+id/card_autodnd"
              android:layout_width="match_parent"
 diff --git a/app/src/main/res/layout/item_filtered_notification.xml b/app/src/main/res/layout/item_filtered_notification.xml
 new file mode 100644
@@ -4500,10 +4712,10 @@ index 00000000..48a61191
 +</resources>
 diff --git a/app/src/main/res/values/strings_notification_filter.xml b/app/src/main/res/values/strings_notification_filter.xml
 new file mode 100644
-index 00000000..a7bd241c
+index 00000000..03e7b468
 --- /dev/null
 +++ b/app/src/main/res/values/strings_notification_filter.xml
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,140 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<resources>
 +    <!-- Entry on the Scheduled Notifications screen -->
@@ -4556,6 +4768,21 @@ index 00000000..a7bd241c
 +    <string name="nf_access_missing">Notification access is off, so nothing is being filtered.</string>
 +    <string name="nf_allow_access">Allow access</string>
 +    <string name="nf_pending_change">This change waits for your settings change delay before it applies.</string>
++
++    <!-- Lines of a change waiting out the settings change delay -->
++    <string name="nf_waiting_allowed_removed">Apps that can always notify, removed: %1$s</string>
++    <string name="nf_waiting_allowed_added">Apps that can always notify, added: %1$s</string>
++    <string name="nf_waiting_allow_rules_removed">Types always allowed, removed: %1$s</string>
++    <string name="nf_waiting_allow_rules_added">Types always allowed, added: %1$s</string>
++    <string name="nf_waiting_filter_rules_removed">Types always filtered, removed: %1$s</string>
++    <string name="nf_waiting_filter_rules_added">Types always filtered, added: %1$s</string>
++    <string name="nf_waiting_allow_words_removed">Words that always allow, removed: %1$s</string>
++    <string name="nf_waiting_allow_words_added">Words that always allow, added: %1$s</string>
++    <string name="nf_waiting_filter_words_removed">Words that filter out, removed: %1$s</string>
++    <string name="nf_waiting_filter_words_added">Words that filter out, added: %1$s</string>
++    <string name="nf_waiting_while_blocked_removed">Still notify while blocked, removed: %1$s</string>
++    <string name="nf_waiting_while_blocked_added">Still notify while blocked, added: %1$s</string>
++    <string name="nf_waiting_reminders">Reminder times change</string>
 +
 +    <!-- List screen -->
 +    <string name="nf_list_title">Filtered notifications</string>
@@ -4662,6 +4889,471 @@ index 00000000..83f6e676
 +    <exclude domain="database" path="notification_filter.db-wal" />
 +    <exclude domain="database" path="notification_filter.db-shm" />
 +</full-backup-content>
+diff --git a/app/src/test/java/neth/iecal/curbox/blockers/NotificationFilterBlockedNowTest.kt b/app/src/test/java/neth/iecal/curbox/blockers/NotificationFilterBlockedNowTest.kt
+new file mode 100644
+index 00000000..82f5fd7a
+--- /dev/null
++++ b/app/src/test/java/neth/iecal/curbox/blockers/NotificationFilterBlockedNowTest.kt
+@@ -0,0 +1,162 @@
++package neth.iecal.curbox.blockers
++
++import neth.iecal.curbox.data.models.AllAppsExceptConfig
++import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
++import neth.iecal.curbox.data.models.AppGroup
++import neth.iecal.curbox.data.models.AppGroupConfig
++import neth.iecal.curbox.data.models.AppTimeConfig
++import neth.iecal.curbox.data.models.AppUsageConfig
++import neth.iecal.curbox.data.models.BlockRef
++import neth.iecal.curbox.data.models.ScheduleLink
++import neth.iecal.curbox.data.models.TimeInterval
++import neth.iecal.curbox.utils.ActiveTimeGroupWindow
++import neth.iecal.curbox.utils.LinkedBlocksResolver
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.util.Calendar
++
++class NotificationFilterBlockedNowTest {
++
++    /** A Wednesday at 12:00, local time. */
++    private val noon: Long = Calendar.getInstance().apply {
++        set(2026, Calendar.DECEMBER, 16, 12, 0, 0)
++        set(Calendar.MILLISECOND, 0)
++    }.timeInMillis
++
++    private fun hours(start: Int, end: Int) =
++        AppTimeConfig(isEveryday = true, everydayIntervals = mutableListOf(TimeInterval(start, 0, end, 0)))
++
++    private fun group(
++        id: String,
++        packages: List<String> = listOf("video"),
++        schedule: AppTimeConfig = hours(9, 17),
++        limitMinutes: Long = 30,
++        onEachOpen: Boolean = false,
++        isActive: Boolean = true,
++        websites: List<String> = emptyList()
++    ) = AppGroup(
++        id = id,
++        name = id,
++        selectedPackages = packages,
++        selectedKeywords = websites,
++        config = AppGroupConfig(schedule, AppUsageConfig(isDailyUniform = true, uniformLimit = limitMinutes)),
++        isActive = isActive,
++        warningScreenConfig = if (onEachOpen) AppBlockerWarningScreenConfig(isOnOpenConfig = true)
++        else AppBlockerWarningScreenConfig()
++    )
++
++    private fun blocked(
++        groups: List<AppGroup>,
++        packageName: String = "video",
++        now: Long = noon,
++        unlocks: Map<String, Long> = emptyMap(),
++        usedUp: Set<String> = emptySet()
++    ): Boolean = NotificationFilterBlockedNow.isBlocked(
++        packageName,
++        NotificationFilterBlockedNow.blockingGroups(groups),
++        now,
++        unlockEndMs = { unlocks[it] ?: 0L },
++        isUsageUsedUp = { group, _ -> group.id in usedUp }
++    )
++
++    @Test
++    fun aGroupThatBlocksOnEachOpenBlocksDuringItsHours() {
++        val onOpen = group("focus", onEachOpen = true)
++        assertTrue(blocked(listOf(onOpen)))
++        assertFalse(blocked(listOf(onOpen), packageName = "chat"))
++        assertFalse(blocked(listOf(onOpen.copy(config = onOpen.config!!.copy(schedule = hours(18, 22))))))
++    }
++
++    @Test
++    fun aUsageLimitBlocksOnlyOnceUsedUp() {
++        val limited = group("limit")
++        assertFalse(blocked(listOf(limited)))
++        assertTrue(blocked(listOf(limited), usedUp = setOf("limit")))
++    }
++
++    @Test
++    fun usageIsReadForTheActiveWindowOnly() {
++        var window: ActiveTimeGroupWindow? = null
++        NotificationFilterBlockedNow.isBlocked(
++            "video",
++            NotificationFilterBlockedNow.blockingGroups(listOf(group("limit"))),
++            noon,
++            unlockEndMs = { 0L },
++            isUsageUsedUp = { _, w -> window = w; false }
++        )
++        assertEquals(noon - 3 * 60 * 60_000L, window!!.startMs)
++        assertEquals(noon + 5 * 60 * 60_000L, window!!.endMs)
++    }
++
++    @Test
++    fun anUnlockedGroupDoesNotBlockUntilTheUnlockEnds() {
++        val onOpen = group("focus", onEachOpen = true)
++        assertFalse(blocked(listOf(onOpen), unlocks = mapOf("focus" to noon + 60_000L)))
++        assertTrue(blocked(listOf(onOpen), unlocks = mapOf("focus" to noon - 60_000L)))
++    }
++
++    @Test
++    fun anyGroupThatBlocksIsEnough() {
++        val unlocked = group("a", onEachOpen = true)
++        val other = group("b", onEachOpen = true)
++        assertTrue(blocked(listOf(unlocked, other), unlocks = mapOf("a" to noon + 60_000L)))
++    }
++
++    @Test
++    fun groupsThatAreOffUnsetOrOnlyWebsitesNeverBlock() {
++        // A temporarily disabled group is off until the job turns it back on, as in the app blocker.
++        val off = group("off", onEachOpen = true, isActive = false).copy(temporarilyDisabledUntilMs = noon + 60_000L)
++        val unset = group("unset", onEachOpen = true).copy(config = null)
++        val websitesOnly = group("web", packages = emptyList(), websites = listOf("video.com"), onEachOpen = true)
++        val groups = listOf(off, unset, websitesOnly)
++        assertTrue(NotificationFilterBlockedNow.blockingGroups(groups).isEmpty())
++        assertFalse(blocked(groups))
++    }
++
++    @Test
++    fun linkedHoursAreTheSourcesHours() {
++        val work = group("work", packages = listOf("mail"), schedule = hours(18, 22), isActive = false)
++        val linked = group("linked", schedule = hours(9, 17), onEachOpen = true)
++            .copy(scheduleLink = ScheduleLink(sources = listOf(BlockRef("app", "work"))))
++        val resolved = LinkedBlocksResolver.resolve(listOf(work, linked))
++        assertFalse(blocked(resolved))
++        val evening = noon + 7 * 60 * 60_000L
++        assertTrue(blocked(resolved, now = evening))
++    }
++
++    @Test
++    fun allAppsExceptGroupsBlockEveryAppButTheAllowedOnes() {
++        val except = group("except", packages = listOf("chat"), onEachOpen = true)
++            .copy(allAppsExcept = AllAppsExceptConfig(enabled = true, allowedPackages = listOf("chat")))
++        val expanded = LinkedBlocksResolver.withAllAppsExceptExpanded(listOf(except), setOf("chat", "video", "shop"))
++        assertTrue(blocked(expanded, packageName = "video"))
++        assertTrue(blocked(expanded, packageName = "shop"))
++        assertFalse(blocked(expanded, packageName = "chat"))
++    }
++
++    @Test
++    fun untilAppsAreReadAgainAnAllAppsExceptGroupKeepsItsLastAppsNotItsAllowedList() {
++        val except = group("except", packages = listOf("chat"), onEachOpen = true)
++            .copy(allAppsExcept = AllAppsExceptConfig(enabled = true, allowedPackages = listOf("chat")))
++        val plain = group("plain", packages = listOf("game"), onEachOpen = true)
++        val first = NotificationFilterBlockedNow.provisionalGroups(listOf(except, plain), emptyList())
++        assertEquals(listOf("plain"), first.map { it.id })
++
++        val previous = NotificationFilterBlockedNow.blockingGroups(
++            LinkedBlocksResolver.withAllAppsExceptExpanded(listOf(except, plain), setOf("chat", "video"))
++        )
++        val next = NotificationFilterBlockedNow.provisionalGroups(listOf(except, plain), previous)
++        assertEquals(setOf("video"), next.first { it.id == "except" }.packages)
++        assertEquals(setOf("game"), next.first { it.id == "plain" }.packages)
++    }
++
++    @Test
++    fun theLimitIsTodaysLimit() {
++        assertEquals(30 * 60_000L, NotificationFilterBlockedNow.usageLimitMs(AppUsageConfig(uniformLimit = 30), noon))
++        val perDay = AppUsageConfig(isDailyUniform = false, dailyLimits = LongArray(7) { it * 10L })
++        // Wednesday is day 3, counting from Sunday.
++        assertEquals(30 * 60_000L, NotificationFilterBlockedNow.usageLimitMs(perDay, noon))
++    }
++}
+diff --git a/app/src/test/java/neth/iecal/curbox/blockers/NotificationFilterRulesTest.kt b/app/src/test/java/neth/iecal/curbox/blockers/NotificationFilterRulesTest.kt
+new file mode 100644
+index 00000000..a3f3f2eb
+--- /dev/null
++++ b/app/src/test/java/neth/iecal/curbox/blockers/NotificationFilterRulesTest.kt
+@@ -0,0 +1,221 @@
++package neth.iecal.curbox.blockers
++
++import neth.iecal.curbox.data.models.NotificationChannelRule
++import neth.iecal.curbox.data.models.NotificationFilterConfig
++import neth.iecal.curbox.data.models.NotificationKeywordRule
++import neth.iecal.curbox.data.models.ScheduledNotificationsConfig
++import neth.iecal.curbox.utils.RestrictionComparator
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class NotificationFilterRulesTest {
++
++    private val on = NotificationFilterConfig(isActive = true, allowedApps = listOf("chat"))
++
++    private fun facts(
++        packageName: String = "shop",
++        channelId: String? = "deals",
++        isFromCurbox: Boolean = false,
++        isUrgent: Boolean = false,
++        isOngoing: Boolean = false,
++        hasLauncherEntry: Boolean = true,
++        isBlockedNow: Boolean = false,
++        channelName: String? = null,
++        parentChannelId: String? = null,
++        text: String = ""
++    ) = NotificationFacts(
++        packageName, channelId, isFromCurbox, isUrgent, isOngoing, hasLauncherEntry, isBlockedNow,
++        channelName, parentChannelId, text
++    )
++
++    // What gets filtered
++
++    @Test
++    fun nothingIsFilteredWhileTheFilterIsOff() {
++        assertFalse(NotificationFilterRules.shouldFilter(on.copy(isActive = false), facts()))
++    }
++
++    @Test
++    fun appsThatAreNotAllowedAreFiltered() {
++        assertTrue(NotificationFilterRules.shouldFilter(on, facts()))
++        assertFalse(NotificationFilterRules.shouldFilter(on, facts(packageName = "chat")))
++    }
++
++    @Test
++    fun partsOfAndroidWithoutALauncherIconComeThrough() {
++        assertFalse(NotificationFilterRules.shouldFilter(on, facts(packageName = "android", hasLauncherEntry = false)))
++    }
++
++    @Test
++    fun callsAlarmsAndTheCountNotificationAlwaysComeThrough() {
++        val strict = on.copy(filterBlockedApps = true, channelRules = listOf(NotificationChannelRule("shop", "deals", allow = false)))
++        assertFalse(NotificationFilterRules.shouldFilter(strict, facts(isUrgent = true, isBlockedNow = true)))
++        assertFalse(NotificationFilterRules.shouldFilter(strict, facts(isFromCurbox = true, isBlockedNow = true)))
++    }
++
++    @Test
++    fun ongoingNotificationsComeThroughUnlessAlsoFiltered() {
++        assertFalse(NotificationFilterRules.shouldFilter(on, facts(isOngoing = true)))
++        assertTrue(NotificationFilterRules.shouldFilter(on.copy(hideOngoing = true), facts(isOngoing = true)))
++    }
++
++    @Test
++    fun curboxOwnNotificationsComeThroughByDefault() {
++        // The listener reports Curbox's own package without a launcher entry, so nudges,
++        // recaps, focus sessions and timers fall through to "part of Android".
++        val curbox = facts(packageName = "neth.iecal.curbox", channelId = "nudges", hasLauncherEntry = false)
++        assertFalse(NotificationFilterRules.shouldFilter(on, curbox))
++        assertFalse(NotificationFilterRules.shouldFilter(on.copy(hideOngoing = true), curbox.copy(isOngoing = true)))
++    }
++
++    @Test
++    fun aTypeRuleWinsOverTheAppList() {
++        val rules = on.copy(
++            channelRules = listOf(
++                NotificationChannelRule("shop", "orders", allow = true),
++                NotificationChannelRule("chat", "ads", allow = false)
++            )
++        )
++        assertFalse(NotificationFilterRules.shouldFilter(rules, facts(channelId = "orders")))
++        assertTrue(NotificationFilterRules.shouldFilter(rules, facts(packageName = "chat", channelId = "ads")))
++        // A rule also covers the system part it names, launcher icon or not.
++        assertTrue(
++            NotificationFilterRules.shouldFilter(
++                rules.copy(channelRules = listOf(NotificationChannelRule("android", "x", allow = false))),
++                facts(packageName = "android", channelId = "x", hasLauncherEntry = false)
++            )
++        )
++    }
++
++    @Test
++    fun conversationsFollowTheTypeTheyWereMadeFromAndRulesCanMatchByName() {
++        val byParent = on.copy(channelRules = listOf(NotificationChannelRule("shop", "messages", allow = true)))
++        assertFalse(NotificationFilterRules.shouldFilter(byParent, facts(channelId = "conv-1", parentChannelId = "messages")))
++        val byName = on.copy(channelRules = listOf(NotificationChannelRule("shop", "", allow = true, channelName = "Order updates")))
++        assertFalse(NotificationFilterRules.shouldFilter(byName, facts(channelId = "x", channelName = " order updates ")))
++    }
++
++    @Test
++    fun allowWordsWinOverFilterWords() {
++        val words = on.copy(
++            keywordRules = listOf(
++                NotificationKeywordRule("chat", "", allowKeywords = listOf("Mom"), filterKeywords = listOf("promo"))
++            )
++        )
++        assertTrue(NotificationFilterRules.shouldFilter(words, facts(packageName = "chat", text = "big promo today")))
++        assertFalse(NotificationFilterRules.shouldFilter(words, facts(packageName = "chat", text = "promo from mom")))
++    }
++
++    @Test
++    fun blockedAppsAreFilteredUnlessTheyStillNotifyWhileBlocked() {
++        val blocking = on.copy(filterBlockedApps = true)
++        assertTrue(NotificationFilterRules.shouldFilter(blocking, facts(packageName = "chat", isBlockedNow = true)))
++        assertFalse(NotificationFilterRules.shouldFilter(blocking, facts(packageName = "chat", isBlockedNow = false)))
++        val appThrough = blocking.copy(blockedAllowThrough = listOf("chat"))
++        assertFalse(NotificationFilterRules.shouldFilter(appThrough, facts(packageName = "chat", isBlockedNow = true)))
++        // Getting through while blocked only skips this step: a shop that is not allowed stays filtered.
++        assertTrue(NotificationFilterRules.shouldFilter(blocking.copy(blockedAllowThrough = listOf("shop")), facts(isBlockedNow = true)))
++        val typeThrough = blocking.copy(blockedAllowThrough = listOf(NotificationFilterConfig.entryFor("chat", "calls")))
++        assertFalse(NotificationFilterRules.shouldFilter(typeThrough, facts(packageName = "chat", channelId = "calls", isBlockedNow = true)))
++        assertTrue(NotificationFilterRules.shouldFilter(typeThrough, facts(packageName = "chat", channelId = "other", isBlockedNow = true)))
++    }
++
++    @Test
++    fun blockedStateIsIgnoredWhileTheOptionIsOff() {
++        assertFalse(NotificationFilterRules.shouldFilter(on, facts(packageName = "chat", isBlockedNow = true)))
++    }
++
++    // Settings change delay
++
++    @Test
++    fun anythingIsStricterWhileTheFilterIsOff() {
++        assertTrue(NotificationFilterRules.isSameOrStricter(NotificationFilterConfig(), on))
++        assertTrue(NotificationFilterRules.isSameOrStricter(NotificationFilterConfig(), NotificationFilterConfig()))
++    }
++
++    @Test
++    fun turningTheFilterOffWaits() {
++        assertFalse(NotificationFilterRules.isSameOrStricter(on, on.copy(isActive = false)))
++    }
++
++    @Test
++    fun allowingMoreAppsWaitsAndAllowingFewerDoesNot() {
++        assertFalse(NotificationFilterRules.isSameOrStricter(on, on.copy(allowedApps = listOf("chat", "shop"))))
++        assertTrue(NotificationFilterRules.isSameOrStricter(on, on.copy(allowedApps = emptyList())))
++    }
++
++    @Test
++    fun typeRulesThatLetMoreThroughWait() {
++        val filterRule = NotificationChannelRule("chat", "ads", allow = false)
++        val allowRule = NotificationChannelRule("shop", "orders", allow = true)
++        val withRules = on.copy(channelRules = listOf(filterRule, allowRule))
++        assertFalse(NotificationFilterRules.isSameOrStricter(withRules, withRules.copy(channelRules = listOf(allowRule))))
++        assertTrue(NotificationFilterRules.isSameOrStricter(withRules, withRules.copy(channelRules = listOf(filterRule))))
++        assertFalse(
++            NotificationFilterRules.isSameOrStricter(
++                withRules,
++                withRules.copy(channelRules = withRules.channelRules + NotificationChannelRule("shop", "deals", allow = true))
++            )
++        )
++        assertTrue(
++            NotificationFilterRules.isSameOrStricter(
++                withRules,
++                withRules.copy(channelRules = withRules.channelRules + NotificationChannelRule("shop", "deals", allow = false))
++            )
++        )
++    }
++
++    @Test
++    fun keywordsThatLetMoreThroughWait() {
++        val words = on.copy(keywordRules = listOf(NotificationKeywordRule("chat", "", listOf("mom"), listOf("promo"))))
++        assertFalse(
++            NotificationFilterRules.isSameOrStricter(
++                words, words.copy(keywordRules = listOf(NotificationKeywordRule("chat", "", listOf("mom", "dad"), listOf("promo"))))
++            )
++        )
++        assertFalse(
++            NotificationFilterRules.isSameOrStricter(
++                words, words.copy(keywordRules = listOf(NotificationKeywordRule("chat", "", listOf("mom"), emptyList())))
++            )
++        )
++        assertTrue(
++            NotificationFilterRules.isSameOrStricter(
++                words, words.copy(keywordRules = listOf(NotificationKeywordRule("chat", "", emptyList(), listOf("PROMO", "sale"))))
++            )
++        )
++    }
++
++    @Test
++    fun turningTogglesOffAndLettingMoreThroughWhileBlockedWaits() {
++        val strict = on.copy(hideOngoing = true, filterBlockedApps = true, blockedAllowThrough = listOf("chat"))
++        assertFalse(NotificationFilterRules.isSameOrStricter(strict, strict.copy(hideOngoing = false)))
++        assertFalse(NotificationFilterRules.isSameOrStricter(strict, strict.copy(filterBlockedApps = false)))
++        assertFalse(NotificationFilterRules.isSameOrStricter(strict, strict.copy(blockedAllowThrough = listOf("chat", "shop"))))
++        assertTrue(NotificationFilterRules.isSameOrStricter(strict, strict.copy(blockedAllowThrough = emptyList())))
++        assertTrue(NotificationFilterRules.isSameOrStricter(on, strict))
++    }
++
++    @Test
++    fun remindersCountAndStripNeverWait() {
++        val changed = on.copy(
++            reminderMinutesByWeekday = List(7) { listOf(9 * 60) },
++            resetCountOnOpen = false,
++            stripEntries = listOf("shop")
++        )
++        assertTrue(NotificationFilterRules.isSameOrStricter(on, changed))
++        assertTrue(NotificationFilterRules.isSameOrStricter(changed, on))
++    }
++
++    @Test
++    fun theScheduledNotificationsComparatorChecksBothModes() {
++        val filterOn = ScheduledNotificationsConfig(filter = on)
++        val holdOn = ScheduledNotificationsConfig(isActive = true, deliveryMinutes = listOf(9 * 60))
++        // Switching from the filter to holding turns the filter off, so it waits; and back.
++        assertFalse(RestrictionComparator.scheduledNotifications(filterOn, holdOn))
++        assertFalse(RestrictionComparator.scheduledNotifications(holdOn, filterOn))
++        assertFalse(RestrictionComparator.scheduledNotifications(filterOn, filterOn.copy(filter = on.copy(allowedApps = listOf("chat", "shop")))))
++        assertTrue(RestrictionComparator.scheduledNotifications(filterOn, filterOn.copy(filter = on.copy(allowedApps = emptyList()))))
++        assertTrue(RestrictionComparator.scheduledNotifications(ScheduledNotificationsConfig(), filterOn))
++    }
++}
+diff --git a/app/src/test/java/neth/iecal/curbox/data/models/NotificationFilterConfigTest.kt b/app/src/test/java/neth/iecal/curbox/data/models/NotificationFilterConfigTest.kt
+new file mode 100644
+index 00000000..147ac068
+--- /dev/null
++++ b/app/src/test/java/neth/iecal/curbox/data/models/NotificationFilterConfigTest.kt
+@@ -0,0 +1,64 @@
++package neth.iecal.curbox.data.models
++
++import com.google.gson.Gson
++import kotlinx.coroutines.runBlocking
++import neth.iecal.curbox.utils.GsonSerializer
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.io.ByteArrayInputStream
++
++class NotificationFilterConfigTest {
++
++    private fun read(json: String): Settings =
++        runBlocking {
++            GsonSerializer(Gson(), Settings::class.java, Settings()).readFrom(ByteArrayInputStream(json.toByteArray()))
++        }
++
++    @Test
++    fun settingsSavedByPatchedCurbox7LoadWithTheirFilter() {
++        val settings = read(
++            """{
++            "scheduledNotificationsConfig":{
++                "isActive":false,
++                "allowedApps":["held.app"],
++                "deliveryMinutes":[540],
++                "filter":{
++                    "isActive":true,
++                    "isSeeded":true,
++                    "allowedApps":["chat"],
++                    "channelRules":[{"packageName":"shop","channelId":"orders","allow":true,"channelName":""}],
++                    "keywordRules":[{"packageName":"chat","channelId":"","allowKeywords":["mom"],"filterKeywords":["promo"]}],
++                    "hideOngoing":true,
++                    "filterBlockedApps":true,
++                    "blockedAllowThrough":["chat|calls"],
++                    "resetCountOnOpen":false,
++                    "stripEntries":["sync"],
++                    "reminderMinutesByWeekday":[[],[540],[],[],[],[],[]]
++                }
++            }
++        }"""
++        )
++        val filter = settings.scheduledNotificationsConfig.filter
++        assertTrue(filter.isActive)
++        assertTrue(filter.isSeeded)
++        assertEquals(listOf("chat"), filter.allowedApps)
++        assertEquals(NotificationChannelRule("shop", "orders", allow = true), filter.channelRules.single())
++        assertEquals(listOf("promo"), filter.keywordRules.single().filterKeywords)
++        assertTrue(filter.hideOngoing)
++        assertTrue(filter.filterBlockedApps)
++        assertTrue(filter.allowsThroughWhileBlocked("chat", "calls"))
++        assertFalse(filter.resetCountOnOpen)
++        assertTrue(filter.isInStrip("sync", null))
++        assertEquals(listOf(540), filter.remindersFor(1))
++        assertEquals(listOf("held.app"), settings.scheduledNotificationsConfig.allowedApps)
++    }
++
++    @Test
++    fun settingsWithoutAFilterLoadWithItOff() {
++        val filter = read("""{"scheduledNotificationsConfig":{"isActive":true}}""").scheduledNotificationsConfig.filter
++        assertEquals(NotificationFilterConfig(), filter)
++        assertFalse(filter.isActive)
++    }
++}
 -- 
 2.43.0
 

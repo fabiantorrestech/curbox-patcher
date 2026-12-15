@@ -1,4 +1,4 @@
-From 940ff71c7531b02abb1ffc50427413fc38bfbbab Mon Sep 17 00:00:00 2001
+From 74b3a455db173628f0b3fc2e9bc2d07a04194ddf Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Mon, 14 Dec 2026 15:06:55 -0600
 Subject: [PATCH] fix(ui hider): keep covers up over apps that send few events
@@ -100,7 +100,7 @@ index 00000000..16d9950b
 +    }
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt b/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
-index 399d4c19..6f1ae169 100644
+index fdeca074..7c1de983 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
 @@ -7,6 +7,7 @@ import android.content.Context.RECEIVER_EXPORTED
@@ -111,7 +111,7 @@ index 399d4c19..6f1ae169 100644
  import android.os.SystemClock
  import android.util.Log
  import android.view.accessibility.AccessibilityEvent
-@@ -42,7 +43,7 @@ class UiHider : BaseBlocker() {
+@@ -43,7 +44,7 @@ class UiHider : BaseBlocker() {
      companion object {
          const val INTENT_ACTION_REFRESH_UI_HIDER = "neth.iecal.curbox.refresh.uihider"
          private const val MIN_RUN_INTERVAL_MS = 80L
@@ -120,7 +120,7 @@ index 399d4c19..6f1ae169 100644
      }
  
      private lateinit var service: BaseBlockingService
-@@ -52,7 +53,8 @@ class UiHider : BaseBlocker() {
+@@ -53,7 +54,8 @@ class UiHider : BaseBlocker() {
      private var config = UiHiderConfig()
      private var blockerScope: CoroutineScope? = null
      private var settingsJob: Job? = null
@@ -130,7 +130,7 @@ index 399d4c19..6f1ae169 100644
  
      private var screenWidth = 0
      private var screenHeight = 0
-@@ -60,8 +62,9 @@ class UiHider : BaseBlocker() {
+@@ -61,8 +63,9 @@ class UiHider : BaseBlocker() {
  
      @Volatile private var scriptsByPackage: Map<String, List<CompiledScript>> = emptyMap()
  
@@ -142,7 +142,7 @@ index 399d4c19..6f1ae169 100644
  
      // Last overlay set handed to the manager; lets us skip re-posting an identical frame.
      @Volatile private var lastCommands: List<DrawCommand> = emptyList()
-@@ -107,7 +110,7 @@ class UiHider : BaseBlocker() {
+@@ -126,7 +129,7 @@ class UiHider : BaseBlocker() {
      fun removeReceivers() {
          try { service.unregisterReceiver(refreshReceiver) } catch (_: Exception) {}
          settingsJob?.cancel()
@@ -151,7 +151,7 @@ index 399d4c19..6f1ae169 100644
          blockerScope?.cancel()
          blockerScope = null
          clearOverlays()
-@@ -131,10 +134,10 @@ class UiHider : BaseBlocker() {
+@@ -150,10 +153,10 @@ class UiHider : BaseBlocker() {
          }
          scriptsByPackage = newMap
          if (!config.isActive) {
@@ -164,7 +164,7 @@ index 399d4c19..6f1ae169 100644
          }
      }
  
-@@ -145,10 +148,11 @@ class UiHider : BaseBlocker() {
+@@ -164,10 +167,11 @@ class UiHider : BaseBlocker() {
  
          val scripts = scriptsByPackage[pkg]
          if (scripts.isNullOrEmpty()) {
@@ -178,7 +178,7 @@ index 399d4c19..6f1ae169 100644
              }
              return
          }
-@@ -166,9 +170,18 @@ class UiHider : BaseBlocker() {
+@@ -185,9 +189,18 @@ class UiHider : BaseBlocker() {
              text = event.text.joinToString(" ").takeIf { it.isNotEmpty() },
              className = event.className?.toString()
          )
@@ -199,7 +199,7 @@ index 399d4c19..6f1ae169 100644
          }
      }
  
-@@ -208,9 +221,43 @@ class UiHider : BaseBlocker() {
+@@ -227,9 +240,43 @@ class UiHider : BaseBlocker() {
          }
      }
  
@@ -245,7 +245,7 @@ index 399d4c19..6f1ae169 100644
              try {
                  root.packageName?.toString()
              } finally {
-@@ -218,30 +265,28 @@ class UiHider : BaseBlocker() {
+@@ -237,30 +284,28 @@ class UiHider : BaseBlocker() {
              }
          } catch (t: Throwable) {
              Log.e("UiHider", "Error reading the active window", t)
@@ -292,16 +292,16 @@ index 399d4c19..6f1ae169 100644
          lastCommands = emptyList()
      }
 diff --git a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-index 3da3d7aa..bd9ef539 100644
+index 866b7cc0..de65acb2 100644
 --- a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 +++ b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-@@ -115,6 +115,7 @@ class AppBlockerService : BaseBlockingService() {
-             grayScaleFilter.doGrayscaleCheck(event)
+@@ -121,6 +121,7 @@ class AppBlockerService : BaseBlockingService() {
              focusModeBlocker.doFocusModeCheck(event)
              sipStretch.onEvent(event)
+             nudges.onEvent(event)
 +            if (BuildConfig.SUPPORTS_UI_HIDER) uiHider.onEventArrived(event)
          } catch (t: Throwable) {
-             Log.e("error", t.message ?: "Unknown error")
+             Log.e("AppBlockerService", "Blocker service failed (${t.javaClass.simpleName})")
              crashLogger.logNonFatalError(Exception(t))
 diff --git a/app/src/test/java/neth/iecal/curbox/blockers/uihider/HiderWatchTest.kt b/app/src/test/java/neth/iecal/curbox/blockers/uihider/HiderWatchTest.kt
 new file mode 100644
