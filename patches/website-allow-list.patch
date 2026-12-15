@@ -1,0 +1,452 @@
+From 34ab52e9070eaedcb44a75cfd413965552bac04b Mon Sep 17 00:00:00 2001
+From: Curbox Patcher <curbox-patcher@example.invalid>
+Date: Tue, 15 Dec 2026 15:50:47 -0600
+Subject: [PATCH] feat(quick browser): websites that stay open while the
+ browser is blocked
+
+A browser group can list websites the full browser may still show, such as
+a restaurant menu opened from a QR code. The browser opens before Curbox can
+read its address bar, so the group waits up to 3 seconds for the first read.
+A website on the list lets the browser through; any other website, the start
+page or no read at all shows the warning, and moving to another website later
+brings the warning back. Matching uses the website group patterns, strictly:
+a word in the address does not count as the website.
+
+The list lives in the group's Quick browser windows settings and works
+whether quick windows are on or not. Allowing more websites waits out the
+settings change delay, and a browser with allowed websites is never paused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../iecal/curbox/blockers/AllowedSites.kt     | 43 ++++++++++++
+ .../neth/iecal/curbox/blockers/AppBlocker.kt  | 61 ++++++++++++++++-
+ .../iecal/curbox/blockers/QuickBrowserGate.kt |  3 +-
+ .../curbox/data/models/QuickBrowserConfig.kt  | 11 +++
+ .../curbox/services/AppBlockerService.kt      |  1 +
+ .../appBlocker/QuickBrowserRow.kt             | 23 ++++++-
+ .../iecal/curbox/ui/views/QuickBrowserText.kt |  3 +
+ .../main/res/layout/dialog_quick_browser.xml  | 35 ++++++++++
+ app/src/main/res/values/strings.xml           |  8 +++
+ .../iecal/curbox/blockers/AllowedSitesTest.kt | 67 +++++++++++++++++++
+ 10 files changed, 250 insertions(+), 5 deletions(-)
+ create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/AllowedSites.kt
+ create mode 100644 app/src/test/java/neth/iecal/curbox/blockers/AllowedSitesTest.kt
+
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AllowedSites.kt b/app/src/main/java/neth/iecal/curbox/blockers/AllowedSites.kt
+new file mode 100644
+index 00000000..cdc22e69
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/blockers/AllowedSites.kt
+@@ -0,0 +1,43 @@
++package neth.iecal.curbox.blockers
++
++import neth.iecal.curbox.trackers.WebsiteObservation
++import neth.iecal.curbox.utils.CompiledKeywords
++import neth.iecal.curbox.utils.KeywordMatcher
++
++/**
++ * Websites a blocked browser may still show, such as a restaurant menu opened from a QR code.
++ * The browser opens before Curbox can read its address bar, so the group waits a moment for the
++ * first read. A website on the list lets the full browser through; any other website, the start
++ * page or no read at all applies the group's rules. No Android code, so it can be unit tested.
++ */
++object AllowedSites {
++    /** How long a browser that just came to the front may stay while its address is read. */
++    const val FIRST_READ_WAIT_MS = 3_000L
++
++    fun compile(sites: List<String>): CompiledKeywords? =
++        sites.map { it.trim() }.filter { it.isNotEmpty() }
++            .takeIf { it.isNotEmpty() }
++            ?.let { KeywordMatcher.compileKeywords(it) }
++
++    fun matches(patterns: CompiledKeywords, site: WebsiteObservation): Boolean =
++        // Strict: the word "menu" must not allow "youtube.com/?q=menu".
++        KeywordMatcher.matchesPatterns(patterns, site.urlIdentifier, plainWordsMatchAnywhere = false)
++
++    /**
++     * [site] is the website the browser in front shows now, or null when none was read since it
++     * came to the front at [frontSince].
++     */
++    fun decide(
++        patterns: CompiledKeywords?,
++        packageName: String,
++        site: WebsiteObservation?,
++        frontSince: Long,
++        now: Long
++    ): QuickBrowserDecision {
++        if (patterns == null) return QuickBrowserDecision.APPLY_RULES
++        if (site != null && site.packageName == packageName) {
++            return if (matches(patterns, site)) QuickBrowserDecision.LET_THROUGH else QuickBrowserDecision.APPLY_RULES
++        }
++        return if (now - frontSince < FIRST_READ_WAIT_MS) QuickBrowserDecision.WAIT else QuickBrowserDecision.APPLY_RULES
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+index 6a7201c5..44414619 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+@@ -47,6 +47,8 @@ import neth.iecal.curbox.utils.WebsiteLists
+ import neth.iecal.curbox.utils.activeWindow
+ import neth.iecal.curbox.utils.getCurrentKeyboardPackageName
+ import neth.iecal.curbox.utils.nextChangeAfter
++import neth.iecal.curbox.hardcoded.URL_BAR_ID_LIST
++import neth.iecal.curbox.trackers.WebsiteObservation
+ import java.util.Calendar
+ import java.util.concurrent.ConcurrentHashMap
+ import java.util.concurrent.TimeUnit
+@@ -153,6 +155,14 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+ 
+     private val quickBrowser by lazy { QuickBrowserTracker(service) }
+ 
++    /** Each group's websites a blocked browser may still show. Main thread. */
++    private var allowedSitePatterns: Map<String, CompiledKeywords> = emptyMap()
++    /** The website the browser in front shows, from the website tracker. Main thread. */
++    private var currentSite: WebsiteObservation? = null
++    /** The app in front and since when, so a browser gets a moment to show its address. */
++    private var frontPackage = ""
++    private var frontSince = 0L
++
+     fun doAppBlockerCheck(event: AccessibilityEvent?) {
+         if (event == null || (event.eventType and TARGET_EVENTS_MASK) == 0) return
+ 
+@@ -179,6 +189,10 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+         clearFinishedOnEachOpenSessions(packageName)
+ 
+         val now = System.currentTimeMillis()
++        if (packageName != frontPackage) {
++            frontPackage = packageName
++            frontSince = now
++        }
+         quickBrowser.onForegroundPackage(packageName, now)
+         usageDeadline = null
+ 
+@@ -297,8 +311,44 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+         val decision = quickBrowser.decide(entry.groupId, packageName, now)
+         if (decision == QuickBrowserDecision.WAIT) {
+             setUpForcedRefreshChecker("quick_browser:$packageName", quickBrowser.nextRecheckAt(now))
++            return decision
++        }
++        if (decision != QuickBrowserDecision.APPLY_RULES) return decision
++        val siteDecision = allowedSiteDecision(entry.groupId, packageName, now)
++        if (siteDecision == QuickBrowserDecision.WAIT) {
++            // The website tracker's read also triggers a check; this one ends the wait
++            setUpForcedRefreshChecker("allowed_site:$packageName", frontSince + AllowedSites.FIRST_READ_WAIT_MS + 100L)
++        }
++        return siteDecision
++    }
++
++    /** A website the group allows keeps the full browser open. */
++    private fun allowedSiteDecision(groupId: String, packageName: String, now: Long): QuickBrowserDecision {
++        val patterns = allowedSitePatterns[groupId] ?: return QuickBrowserDecision.APPLY_RULES
++        // Curbox can only read the address of the browsers it knows
++        if (packageName !in URL_BAR_ID_LIST) return QuickBrowserDecision.APPLY_RULES
++        val since = if (packageName == frontPackage) frontSince else now
++        return AllowedSites.decide(patterns, packageName, currentSite, since, now)
++    }
++
++    /** From the website tracker, on any thread. Null when the browser leaves its website. */
++    fun onWebsiteObserved(observation: WebsiteObservation?) {
++        handler.post {
++            try {
++                currentSite = observation
++                if (allowedSitePatterns.isEmpty()) return@post
++                val active = service.activeAppPackage() ?: return@post
++                if (active !in URL_BAR_ID_LIST || blockedAppsList[active] == null) return@post
++                // A new website can end, or start, what an allowed website let through
++                lastPackage = ""
++                val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
++                event.packageName = active
++                doAppBlockerCheck(event)
++                event.recycle()
++            } catch (e: Exception) {
++                Log.e("AppBlocker", "Allowed website check failed (${e.javaClass.simpleName})")
++            }
+         }
+-        return decision
+     }
+ 
+     /** The home screen also shows briefly before the warning appears, which is not leaving it. */
+@@ -410,6 +460,10 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+                 quickBrowser.groupConfigs = groups.associate {
+                     it.id to if (it.allAppsExcept.enabled) it.quickBrowser.copy(isEnabled = false) else it.quickBrowser
+                 }
++                val sitePatterns = groups.filter { !it.allAppsExcept.enabled }
++                    .mapNotNull { group -> AllowedSites.compile(group.quickBrowser.allowedSites)?.let { group.id to it } }
++                    .toMap()
++                handler.post { allowedSitePatterns = sitePatterns }
+                 // The share sheet and permission dialog are not leaving the app either.
+                 ghostApps = GhostAppDetector.ignorableGhostApps(service, settings.ghostAppsConfig) +
+                     TRANSIENT_SYSTEM_PACKAGES
+@@ -717,7 +771,10 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+             blockedAppsList[packageName].orEmpty()
+                 .distinctBy { it.groupId }
+                 .filter { it.groupId != blockedEntry.groupId && isEntryRestricting(it, now) }
+-                .filter { quickBrowser.decide(it.groupId, packageName, now) != QuickBrowserDecision.LET_THROUGH }
++                .filter {
++                    quickBrowser.decide(it.groupId, packageName, now) != QuickBrowserDecision.LET_THROUGH &&
++                        allowedSiteDecision(it.groupId, packageName, now) != QuickBrowserDecision.LET_THROUGH
++                }
+         }
+         val (unlocked, blocked) = restricting.partition { isGroupInCooldown(it.groupId, now) }
+         val leader = AppGroupOverlap.leader((blocked + blockedEntry).map { it.toOverlapGroup(now) })
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserGate.kt b/app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserGate.kt
+index a6fe3278..08f64f05 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserGate.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserGate.kt
+@@ -52,7 +52,8 @@ object QuickBrowserGate {
+      * Whether a group that blocks [packageName] right now may have Android pause it (launcher
+      * suspension). A paused browser cannot show any quick window, so a group that lets quick
+      * windows through never pauses a browser that has them. It still blocks the full window.
++     * Nor does one with allowed websites, which a paused browser could not open either.
+      */
+     fun mayPause(config: QuickBrowserConfig, hasQuickWindows: Boolean): Boolean =
+-        !(config.isEnabled && hasQuickWindows)
++        !((config.isEnabled || config.siteKeys().isNotEmpty()) && hasQuickWindows)
+ }
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt
+index 84cedcdf..e8ced722 100644
+--- a/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt
++++ b/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt
+@@ -20,12 +20,23 @@ data class QuickBrowserConfig(
+     val onlyOpeners: List<String> = emptyList(),
+     /** The refused apps when [openerMode] is EXCEPT. */
+     val exceptOpeners: List<String> = emptyList(),
++    /**
++     * Websites the full browser may show while the group blocks it, one pattern each (the same
++     * forms as a website group: a domain, a path, `*` wildcards or `r:` regex). Works whether
++     * quick windows are on or not.
++     */
++    val allowedSites: List<String> = emptyList(),
+ ) {
++    /** The patterns that count, trimmed and in lower case. */
++    fun siteKeys(): Set<String> = allowedSites.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
++
+     /**
+      * True when this config lets through no more than [old] does, so the change is not weaker.
+      * Used by the settings change delay.
+      */
+     fun allowsNoMoreThan(old: QuickBrowserConfig): Boolean {
++        // A website that was not allowed before lets more through.
++        if (!old.siteKeys().containsAll(siteKeys())) return false
+         if (!isEnabled) return true
+         if (!old.isEnabled) return false
+         if (allowWebApps && !old.allowWebApps) return false
+diff --git a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
+index 106b790d..20cbf0d5 100644
+--- a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
++++ b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
+@@ -219,6 +219,7 @@ class AppBlockerService : BaseBlockingService() {
+                 try {
+                     keywordBlocker.onWebsiteObserved(observation)
+                     mindfulMessage.onWebsiteObserved(observation)
++                    appBlocker.onWebsiteObserved(observation)
+                 } catch (t: Throwable) {
+                     if (t is CancellationException) throw t
+ 
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/QuickBrowserRow.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/QuickBrowserRow.kt
+index e9507af2..a9f7830e 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/QuickBrowserRow.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/QuickBrowserRow.kt
+@@ -4,6 +4,7 @@ import android.content.Intent
+ import android.view.View
+ import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.appcompat.app.AppCompatActivity
++import androidx.core.widget.doAfterTextChanged
+ import androidx.fragment.app.Fragment
+ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.LifecycleEventObserver
+@@ -68,7 +69,16 @@ class QuickBrowserRow(private val fragment: Fragment) {
+         val packageManager = row.context.packageManager
+         val hasBrowser = selectedApps.any { QuickBrowserApps.supportsQuickWindows(packageManager, it) }
+         row.visibility = if (hasBrowser) View.VISIBLE else View.GONE
+-        row.text = row.context.getString(R.string.quick_browser_row, QuickBrowserText.value(row.context, config))
++        val value = QuickBrowserText.value(row.context, config)
++        val sites = config.siteKeys().size
++        row.text = if (sites == 0) {
++            row.context.getString(R.string.quick_browser_row, value)
++        } else {
++            row.context.getString(
++                R.string.quick_browser_row,
++                row.context.resources.getQuantityString(R.plurals.quick_browser_row_with_sites, sites, value, sites)
++            )
++        }
+     }
+ 
+     private fun showDialog() {
+@@ -93,12 +103,21 @@ class QuickBrowserRow(private val fragment: Fragment) {
+             bindDialog(binding)
+         }
+         binding.btnPickOpeners.setOnClickListener { openOpenerSelector() }
++        binding.editAllowedSites.setText(config.allowedSites.joinToString("\n"))
++        binding.editAllowedSites.doAfterTextChanged { text ->
++            config = config.copy(
++                allowedSites = text?.toString().orEmpty().lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
++            )
++        }
+ 
+         MaterialAlertDialogBuilder(fragment.requireContext())
+             .setTitle(R.string.quick_browser_title)
+             .setView(binding.root)
+             .setPositiveButton(R.string.done, null)
+-            .setOnDismissListener { dialogBinding = null }
++            .setOnDismissListener {
++                dialogBinding = null
++                refresh()
++            }
+             .show()
+     }
+ 
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/views/QuickBrowserText.kt b/app/src/main/java/neth/iecal/curbox/ui/views/QuickBrowserText.kt
+index 1f6eed15..d9689e65 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/views/QuickBrowserText.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/views/QuickBrowserText.kt
+@@ -29,6 +29,9 @@ object QuickBrowserText {
+             } else if (pickedOpeners(before) != pickedOpeners(after)) {
+                 add(context.getString(R.string.quick_browser_waiting_openers_changed))
+             }
++            if (before.siteKeys() != after.siteKeys()) {
++                add(context.getString(R.string.quick_browser_waiting_sites_changed))
++            }
+             if (after.isEnabled && before.allowWebApps != after.allowWebApps) {
+                 add(change(context, R.string.quick_browser_switch_web_apps, onOff(context, before.allowWebApps), onOff(context, after.allowWebApps)))
+             }
+diff --git a/app/src/main/res/layout/dialog_quick_browser.xml b/app/src/main/res/layout/dialog_quick_browser.xml
+index c86c9cb9..a47bfd95 100644
+--- a/app/src/main/res/layout/dialog_quick_browser.xml
++++ b/app/src/main/res/layout/dialog_quick_browser.xml
+@@ -85,5 +85,40 @@
+                 android:layout_marginTop="8dp"
+                 android:text="@string/quick_browser_pick_apps" />
+         </LinearLayout>
++
++        <TextView
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="24dp"
++            android:letterSpacing="0.1"
++            android:text="@string/quick_browser_sites_title"
++            android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
++            android:textColor="?attr/colorOnSurfaceVariant" />
++
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="4dp"
++            android:text="@string/quick_browser_sites_note"
++            android:textAppearance="?attr/textAppearanceBodySmall"
++            android:textColor="?attr/colorOnSurfaceVariant" />
++
++        <com.google.android.material.textfield.TextInputLayout
++            android:id="@+id/allowed_sites_layout"
++            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp"
++            android:layout_marginBottom="8dp"
++            android:hint="@string/quick_browser_sites_hint">
++
++            <com.google.android.material.textfield.TextInputEditText
++                android:id="@+id/edit_allowed_sites"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:gravity="top"
++                android:inputType="textUri|textMultiLine"
++                android:minLines="3" />
++        </com.google.android.material.textfield.TextInputLayout>
+     </LinearLayout>
+ </ScrollView>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 8ee318a3..468e38ab 100755
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1125,6 +1125,14 @@
+     <string name="quick_browser_value_only">%1$d picked apps</string>
+     <string name="quick_browser_value_except">all but %1$d apps</string>
+     <string name="quick_browser_waiting_openers_changed">Apps that can open quick browser windows changed</string>
++    <string name="quick_browser_sites_title">WEBSITES THAT STAY OPEN</string>
++    <string name="quick_browser_sites_note">The full browser stays open on these websites, even while this group blocks it. Going to any other website brings the warning back. Handy for a menu you open from a QR code.</string>
++    <string name="quick_browser_sites_hint">One website per line, like menu.example.com</string>
++    <plurals name="quick_browser_row_with_sites">
++        <item quantity="one">%1$s, %2$d website stays open</item>
++        <item quantity="other">%1$s, %2$d websites stay open</item>
++    </plurals>
++    <string name="quick_browser_waiting_sites_changed">Websites that stay open changed</string>
+     <string name="select_apps_count_plus_new">Select Apps (%1$d + new installs)</string>
+     <string name="auto_add_new_apps">Add new apps automatically</string>
+     <string name="group_details_apps">%1$d Apps • %2$s</string>
+diff --git a/app/src/test/java/neth/iecal/curbox/blockers/AllowedSitesTest.kt b/app/src/test/java/neth/iecal/curbox/blockers/AllowedSitesTest.kt
+new file mode 100644
+index 00000000..507b1291
+--- /dev/null
++++ b/app/src/test/java/neth/iecal/curbox/blockers/AllowedSitesTest.kt
+@@ -0,0 +1,67 @@
++package neth.iecal.curbox.blockers
++
++import neth.iecal.curbox.data.models.QuickBrowserConfig
++import neth.iecal.curbox.trackers.WebsiteObservation
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class AllowedSitesTest {
++
++    private val firefox = "org.mozilla.firefox"
++    private val patterns = AllowedSites.compile(listOf("menu.example.com", " ", "orders.example.org/table"))!!
++
++    private fun site(url: String, pkg: String = firefox) = WebsiteObservation(pkg, url.substringBefore('/'), url)
++
++    @Test
++    fun `no websites means the group's rules`() {
++        assertNull(AllowedSites.compile(listOf(" ", "")))
++        assertEquals(QuickBrowserDecision.APPLY_RULES, AllowedSites.decide(null, firefox, site("menu.example.com"), 0L, 0L))
++    }
++
++    @Test
++    fun `an allowed website lets the browser through`() {
++        assertEquals(QuickBrowserDecision.LET_THROUGH, AllowedSites.decide(patterns, firefox, site("menu.example.com/dinner"), 0L, 10_000L))
++        assertEquals(QuickBrowserDecision.LET_THROUGH, AllowedSites.decide(patterns, firefox, site("orders.example.org/table/12"), 0L, 10_000L))
++    }
++
++    @Test
++    fun `any other website applies the rules`() {
++        assertEquals(QuickBrowserDecision.APPLY_RULES, AllowedSites.decide(patterns, firefox, site("youtube.com"), 0L, 0L))
++        assertEquals(QuickBrowserDecision.APPLY_RULES, AllowedSites.decide(patterns, firefox, site("orders.example.org/admin"), 0L, 0L))
++        // A word in the address is not the website
++        assertEquals(QuickBrowserDecision.APPLY_RULES, AllowedSites.decide(patterns, firefox, site("youtube.com/results?q=menu.example.com"), 0L, 0L))
++    }
++
++    @Test
++    fun `waits briefly for the first read, then applies the rules`() {
++        assertEquals(QuickBrowserDecision.WAIT, AllowedSites.decide(patterns, firefox, null, 1_000L, 2_000L))
++        assertEquals(
++            QuickBrowserDecision.APPLY_RULES,
++            AllowedSites.decide(patterns, firefox, null, 1_000L, 1_000L + AllowedSites.FIRST_READ_WAIT_MS)
++        )
++    }
++
++    @Test
++    fun `a website another browser shows does not count`() {
++        assertEquals(QuickBrowserDecision.WAIT, AllowedSites.decide(patterns, firefox, site("menu.example.com", "com.android.chrome"), 0L, 100L))
++    }
++
++    @Test
++    fun `allowing more websites is a weaker change`() {
++        val old = QuickBrowserConfig(allowedSites = listOf("menu.example.com"))
++        assertFalse(old.copy(allowedSites = listOf("menu.example.com", "youtube.com")).allowsNoMoreThan(old))
++        assertTrue(old.copy(allowedSites = emptyList()).allowsNoMoreThan(old))
++        assertTrue(old.copy(allowedSites = listOf(" Menu.Example.com ")).allowsNoMoreThan(old))
++        // Even with quick windows off
++        assertFalse(QuickBrowserConfig(isEnabled = false, allowedSites = listOf("a.com")).allowsNoMoreThan(QuickBrowserConfig(isEnabled = false)))
++    }
++
++    @Test
++    fun `a browser with allowed websites is never paused`() {
++        assertFalse(QuickBrowserGate.mayPause(QuickBrowserConfig(isEnabled = false, allowedSites = listOf("a.com")), hasQuickWindows = true))
++        assertTrue(QuickBrowserGate.mayPause(QuickBrowserConfig(isEnabled = false), hasQuickWindows = true))
++    }
++}
+-- 
+2.43.0
+

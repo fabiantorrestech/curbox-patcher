@@ -1,0 +1,1054 @@
+From 9052103b9416998309a100024cb0700d2d44fd36 Mon Sep 17 00:00:00 2001
+From: Curbox Patcher <curbox-patcher@example.invalid>
+Date: Tue, 15 Dec 2026 17:04:44 -0600
+Subject: [PATCH] feat(warning screen): tidier card, wait details and a More
+ options panel
+
+The block shows as a short label with chips for when it ends and the
+unlocks left. "Waits reset" and "Next unlock" are two short labeled lines,
+on the card (default) or at the top of a More options panel, and each can be
+hidden (Reducers > Advanced > Unlock waits > On the warning screen). Emergency
+unlock and "I'm struggling" always sit in that panel, which opens by itself
+when the urge surf offer shows. The breathing circle and its caption sit
+together at the top. When the wait ends, the circle and countdown fade out,
+then the card resizes, then the reason box fades in.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../iecal/curbox/anti_stimulants/BlockInfo.kt |  13 +-
+ .../neth/iecal/curbox/data/models/Settings.kt |   1 +
+ .../curbox/data/models/WarningCardConfig.kt   |  12 +
+ .../curbox/ui/activity/BlockInfoWarning.kt    |  43 ++-
+ .../curbox/ui/activity/UnlockWaitWarning.kt   |  29 ++-
+ .../curbox/ui/activity/WarningActivity.kt     |  84 +++++-
+ .../curbox/ui/activity/WarningCardLayout.kt   |  87 +++++++
+ .../reducers/advanced/UnlockGapFragment.kt    |  26 ++
+ .../java/neth/iecal/curbox/utils/DataStore.kt |   4 +
+ .../res/drawable/bg_warning_more_panel.xml    |   5 +
+ .../res/drawable/ic_warning_chip_clock.xml    |  10 +
+ .../main/res/drawable/ic_warning_chip_key.xml |  10 +
+ .../res/layout/dialog_warning_overlay.xml     | 246 +++++++++++++-----
+ .../main/res/layout/fragment_unlock_gap.xml   |  65 +++++
+ app/src/main/res/values/strings.xml           |  17 ++
+ 15 files changed, 561 insertions(+), 91 deletions(-)
+ create mode 100644 app/src/main/java/neth/iecal/curbox/data/models/WarningCardConfig.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/ui/activity/WarningCardLayout.kt
+ create mode 100644 app/src/main/res/drawable/bg_warning_more_panel.xml
+ create mode 100644 app/src/main/res/drawable/ic_warning_chip_clock.xml
+ create mode 100644 app/src/main/res/drawable/ic_warning_chip_key.xml
+
+diff --git a/app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfo.kt b/app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfo.kt
+index bcfa11d2..e491a7d9 100644
+--- a/app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfo.kt
++++ b/app/src/main/java/neth/iecal/curbox/anti_stimulants/BlockInfo.kt
+@@ -21,7 +21,9 @@ data class BlockInfo(
+     /** When the usage limit refills: the end of the block's current hours. */
+     val usageResetsAt: Long = 0L,
+     /** When the cooldown and growing wait start over. */
+-    val waitsResetAt: Long = 0L
++    val waitsResetAt: Long = 0L,
++    /** When the block's current hours really end, or 0 when it blocks around the clock. */
++    val blockEndsAt: Long = 0L
+ )
+ 
+ /** One piece of the info line under the warning message. */
+@@ -104,10 +106,10 @@ object BlockInfoRules {
+         // "On each open" groups and groups outside their hours count no usage
+         val countsUsage = config != null && window != null &&
+             limitMinutesForToday(config.usage, nowMs) > 0L && !group.warningScreenConfig.isOnOpenConfig
++        val blockEndsAt = config?.schedule?.let { schedule ->
++            UnlockWaitPlan.blockEndsAt(nowMs) { schedule.activeWindow(it)?.endMs }
++        }
+         val waitsResetAt = if (UnlockWaitSettings.of(group.warningScreenConfig).enabled) {
+-            val blockEndsAt = config?.schedule?.let { schedule ->
+-                UnlockWaitPlan.blockEndsAt(nowMs) { schedule.activeWindow(it)?.endMs }
+-            }
+             waitsResetAt(record, nowMs, gapConfig, blockEndsAt)
+         } else {
+             0L
+@@ -116,7 +118,8 @@ object BlockInfoRules {
+             blockName = group.name,
+             usageLeftMs = if (countsUsage && usageUsedUp) 0L else null,
+             usageResetsAt = if (countsUsage) window?.endMs ?: 0L else 0L,
+-            waitsResetAt = waitsResetAt.takeIf { it != Long.MAX_VALUE } ?: 0L
++            waitsResetAt = waitsResetAt.takeIf { it != Long.MAX_VALUE } ?: 0L,
++            blockEndsAt = blockEndsAt?.takeIf { it > nowMs && it != Long.MAX_VALUE } ?: 0L
+         )
+     }
+ 
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/Settings.kt b/app/src/main/java/neth/iecal/curbox/data/models/Settings.kt
+index f8978489..5619e4db 100644
+--- a/app/src/main/java/neth/iecal/curbox/data/models/Settings.kt
++++ b/app/src/main/java/neth/iecal/curbox/data/models/Settings.kt
+@@ -40,6 +40,7 @@ data class Settings(
+     val sipStretchBreakEndsAtMs: Long = 0L,
+     val scheduledNotificationsConfig: ScheduledNotificationsConfig = ScheduledNotificationsConfig(),
+     val urgeSurfConfig: UrgeSurfConfig = UrgeSurfConfig(),
++    val warningCardConfig: WarningCardConfig = WarningCardConfig(),
+     val uiHiderConfig: UiHiderConfig = UiHiderConfig(),
+     val reelCounterOverlayConfig: ReelCounterOverlayConfig = ReelCounterOverlayConfig(),
+     val nextWebsiteRecheckTime: Long = 0L,
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/WarningCardConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/WarningCardConfig.kt
+new file mode 100644
+index 00000000..ab24d877
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/data/models/WarningCardConfig.kt
+@@ -0,0 +1,12 @@
++package neth.iecal.curbox.data.models
++
++/**
++ * How the warning screen shows the unlock wait details ("Waits reset" and "Next unlock").
++ * Only changes what is shown, never what is blocked, so it is not gated by the change delay.
++ */
++data class WarningCardConfig(
++    /** True: the details are on the card. False: they sit at the top of More options. */
++    val detailsOnCard: Boolean = true,
++    val showWaitsReset: Boolean = true,
++    val showNextUnlock: Boolean = true
++)
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/BlockInfoWarning.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/BlockInfoWarning.kt
+index 38fd1be3..4d7c86af 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/activity/BlockInfoWarning.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/activity/BlockInfoWarning.kt
+@@ -28,6 +28,14 @@ import neth.iecal.curbox.utils.LinkedBlocksResolver
+  */
+ internal object BlockInfoWarning {
+ 
++    /** "10:00 PM" today, or with the date when it is another day. */
++    private fun clock(activity: AppCompatActivity, epochMs: Long): String {
++        val date = java.util.Date(epochMs)
++        val time = android.text.format.DateFormat.getTimeFormat(activity).format(date)
++        return if (android.text.format.DateUtils.isToday(epochMs)) time
++        else android.text.format.DateFormat.getMediumDateFormat(activity).format(date) + " " + time
++    }
++
+     fun show(
+         activity: AppCompatActivity,
+         binding: DialogWarningOverlayBinding,
+@@ -35,7 +43,8 @@ internal object BlockInfoWarning {
+         mode: Int,
+         groupId: String,
+         message: String?,
+-        isConfirmOnly: Boolean
++        isConfirmOnly: Boolean,
++        cardLayout: WarningCardLayout
+     ) {
+         val noLimit = activity.getString(R.string.mindful_no_usage_limit)
+         val noWaits = activity.getString(R.string.block_info_no_waits)
+@@ -51,7 +60,9 @@ internal object BlockInfoWarning {
+             mode == Constants.WARNING_SCREEN_MODE_KEYWORD_BLOCKER
+         if (!isGroupWarning || groupId.isEmpty()) return
+         val wantsLine = config.showBlockInfo && !isConfirmOnly
+-        if (!wantsLine && !fillsMessage) return
++        // The waits reset line has its own switch, so the group is read for it too
++        val wantsReset = config.isUnlockGapEnabled && !isConfirmOnly
++        if (!wantsLine && !fillsMessage && !wantsReset) return
+ 
+         activity.lifecycleScope.launch {
+             try {
+@@ -64,19 +75,35 @@ internal object BlockInfoWarning {
+                     BlockInfoRules.forGroup(group, System.currentTimeMillis(), settings.unlockGapConfig, record, usageUsedUp = true)
+                 } ?: return@launch
+                 showMessage(info)
++                if (wantsReset && info.waitsResetAt > 0L) {
++                    val time = clock(activity, info.waitsResetAt)
++                    cardLayout.setWaitsReset(
++                        if (info.waitsResetAt == info.blockEndsAt) {
++                            activity.getString(R.string.warning_waits_reset_value_block_end, time)
++                        } else {
++                            time
++                        }
++                    )
++                }
+                 if (!wantsLine) return@launch
+-                val line = BlockInfoFormatter.infoParts(info, System.currentTimeMillis()).joinToString(
+-                    activity.getString(R.string.block_info_separator)
+-                ) { part ->
++                // The block's name, and how much use is left; its end time is a chip, the waits reset below
++                val showsUntil = info.blockEndsAt > 0L
++                val line = BlockInfoFormatter.infoParts(info, System.currentTimeMillis()).mapNotNull { part ->
+                     when (part) {
+                         is BlockInfoPart.Name -> part.name
+                         is BlockInfoPart.UsageLeft -> activity.getString(R.string.block_info_left_today, part.span)
+-                        is BlockInfoPart.UsageResetsIn -> activity.getString(R.string.block_info_usage_resets_in, part.span)
+-                        is BlockInfoPart.WaitsResetIn -> activity.getString(R.string.block_info_waits_reset_in, part.span)
++                        is BlockInfoPart.UsageResetsIn ->
++                            if (showsUntil) null else activity.getString(R.string.block_info_usage_resets_in, part.span)
++                        is BlockInfoPart.WaitsResetIn -> null
+                     }
+-                }
++                }.joinToString(activity.getString(R.string.block_info_separator))
+                 binding.blockInfo.text = line
+                 binding.blockInfo.isVisible = line.isNotEmpty()
++                if (showsUntil) {
++                    binding.blockUntil.text = activity.getString(R.string.warning_block_until, clock(activity, info.blockEndsAt))
++                    binding.blockUntil.isVisible = true
++                }
++                cardLayout.refresh()
+             } catch (e: CancellationException) {
+                 throw e
+             } catch (e: Exception) {
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/UnlockWaitWarning.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/UnlockWaitWarning.kt
+index e37cf122..4175f0a5 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/activity/UnlockWaitWarning.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/activity/UnlockWaitWarning.kt
+@@ -78,6 +78,7 @@ internal class UnlockWaitWarning(
+ 
+     private val restartWhenScreenOff = config.restartWaitWhenScreenOff
+     private lateinit var binding: DialogWarningOverlayBinding
++    private var cardLayout: WarningCardLayout? = null
+     private var startWait: () -> Unit = {}
+     private var stopWait: () -> Unit = {}
+     private var holdTimer: CountDownTimer? = null
+@@ -124,9 +125,11 @@ internal class UnlockWaitWarning(
+         canProceed: Boolean,
+         startWait: () -> Unit,
+         stopWait: () -> Unit,
+-        onEmergencyUnlocked: () -> Unit
++        onEmergencyUnlocked: () -> Unit,
++        cardLayout: WarningCardLayout
+     ) {
+         this.binding = binding
++        this.cardLayout = cardLayout
+         this.startWait = startWait
+         this.stopWait = stopWait
+         setupEmergencyUnlock(onEmergencyUnlocked)
+@@ -201,9 +204,11 @@ internal class UnlockWaitWarning(
+         val readyAt = System.currentTimeMillis() + waitMs
+         binding.proceedSeconds.visibility = View.VISIBLE
+         waitLineTimer?.cancel()
++        // The bar above counts down; this line says when, and reads the time left aloud
++        binding.proceedSeconds.text = activity.getString(R.string.warning_ready_at, formatClock(readyAt))
+         waitLineTimer = object : CountDownTimer(waitMs, 1000L) {
+             override fun onTick(millisUntilFinished: Long) {
+-                binding.proceedSeconds.text = activity.getString(
++                binding.proceedSeconds.contentDescription = activity.getString(
+                     R.string.warning_unlock_entry_wait,
+                     UnlockWaitPlan.formatWait((millisUntilFinished + 999L) / 1000L),
+                     formatClock(readyAt)
+@@ -265,15 +270,21 @@ internal class UnlockWaitWarning(
+             groups.map { UnlockHold(it.groupId, it.nextCooldownMn * 60_000L, 0L, it.nextEntryWaitSecs) },
+             plainWaitSecs
+         )
+-        val wait = UnlockWaitPlan.formatWait(next.entryWaitSecs.toLong())
+-        binding.unlockGapNext.visibility = View.VISIBLE
+-        binding.unlockGapNext.text = if (next.gateEndsAt > 0L) {
+-            activity.getString(R.string.warning_unlock_next, UnlockWaitPlan.formatWait(next.gateEndsAt / 1000L), wait)
+-        } else {
+-            activity.getString(R.string.warning_unlock_next_no_cooldown, wait)
+-        }
++        val wait = shortSpan(next.entryWaitSecs.toLong())
++        cardLayout?.setNextUnlock(
++            if (next.gateEndsAt > 0L) {
++                activity.getString(R.string.warning_next_unlock_value, shortSpan(next.gateEndsAt / 1000L), wait)
++            } else {
++                activity.getString(R.string.warning_next_unlock_value_no_cooldown, wait)
++            }
++        )
+     }
+ 
++    /** Whole minutes read as "10 min", anything else as a clock like "2:30". */
++    private fun shortSpan(seconds: Long): String =
++        if (seconds > 0 && seconds % 60 == 0L) activity.getString(R.string.warning_minutes_short, seconds / 60)
++        else UnlockWaitPlan.formatWait(seconds)
++
+     private fun setupEmergencyUnlock(onUnlocked: () -> Unit) {
+         val opensGroup = mode == Constants.WARNING_SCREEN_MODE_APP_BLOCKER ||
+             mode == Constants.WARNING_SCREEN_MODE_KEYWORD_BLOCKER
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
+index 60a3ea4a..4e6b8807 100755
+--- a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
+@@ -186,6 +186,7 @@ class WarningActivity : AppCompatActivity() {
+     private var isUnlockMethodLost = false
+     private var lostUnlockMethodTimer: CountDownTimer? = null
+     private var unlockWait: UnlockWaitWarning? = null
++    private var cardLayout: WarningCardLayout? = null
+ 
+     private lateinit var binding: DialogWarningOverlayBinding
+     private val barcodeLauncher = registerForActivityResult(
+@@ -250,6 +251,17 @@ class WarningActivity : AppCompatActivity() {
+         }
+ 
+         binding = DialogWarningOverlayBinding.inflate(layoutInflater)
++        val cardLayout = WarningCardLayout(binding)
++        this.cardLayout = cardLayout
++        lifecycleScope.launch {
++            try {
++                cardLayout.config = DataStoreManager(applicationContext).settings.first().warningCardConfig
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                CrashLogger(applicationContext).logNonFatalError(e)
++            }
++        }
+         // "Never unlock" protects the blocked content, not the switch that turns the blocker off.
+         val isProceedDisabled = warningScreenConfig.isProceedDisabled && !isConfirmOnly
+         isFocusGoalRequired = warningScreenConfig.isFocusGoalRequirementEnabled
+@@ -277,7 +289,10 @@ class WarningActivity : AppCompatActivity() {
+         } else {
+             if (proceedsLeft >= 0) {
+                 binding.proceedsLeft.visibility = View.VISIBLE
+-                binding.proceedsLeft.text = getString(R.string.warning_proceeds_left, proceedsLeft, warningScreenConfig.allowedProceeds)
++                binding.proceedsLeft.text = getString(R.string.warning_proceeds_left_chip, proceedsLeft, warningScreenConfig.allowedProceeds)
++                binding.proceedsLeft.contentDescription =
++                    getString(R.string.warning_proceeds_left, proceedsLeft, warningScreenConfig.allowedProceeds)
++                cardLayout.refresh()
+             }
+             // The unlock waits can make it longer than the group's own wait
+             val proceedDelayMs = unlockWait.entryWaitMs
+@@ -289,7 +304,12 @@ class WarningActivity : AppCompatActivity() {
+ 
+                     override fun onFinish() {
+                         unlockWait.onWaitFinished()
+-                        animateLayoutChange()
++                        fadeOutWaitViews { showUnlockStep() }
++                    }
++
++                    private fun showUnlockStep() {
++                        if (isFinishing || isDestroyed) return
++                        animateLayoutChange(revealing = true)
+                         countdownAnimator?.cancel()
+                         binding.countdownContainer.visibility = View.GONE
+                         stopBreathing()
+@@ -403,8 +423,10 @@ class WarningActivity : AppCompatActivity() {
+                 countdownAnimator?.cancel()
+                 stopBreathing()
+             },
+-            onEmergencyUnlocked = ::closeWarningScreen
++            onEmergencyUnlocked = ::closeWarningScreen,
++            cardLayout = cardLayout
+         )
++        cardLayout.refresh()
+ 
+         enableEdgeToEdge(
+             statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+@@ -430,7 +452,7 @@ class WarningActivity : AppCompatActivity() {
+         val warningMessage = warningScreenConfig.message.randomOrNull()
+         binding.warningMsg.text = warningMessage
+         binding.warningMsg.isVisible = warningMessage != null
+-        BlockInfoWarning.show(this, binding, warningScreenConfig, mode, targetId, warningMessage, isConfirmOnly)
++        BlockInfoWarning.show(this, binding, warningScreenConfig, mode, targetId, warningMessage, isConfirmOnly, cardLayout)
+         playEntranceAnimation()
+ 
+         if (!isConfirmOnly) setupUrgeSurf(mode)
+@@ -719,6 +741,8 @@ class WarningActivity : AppCompatActivity() {
+                 animateLayoutChange()
+                 binding.urgeSurfOffer.visibility = if (isRepeated) View.VISIBLE else View.GONE
+                 binding.btnStruggling.visibility = View.VISIBLE
++                // A run of unlocks is when the offer matters, so it opens the panel itself
++                if (isRepeated) cardLayout?.openPanel() else cardLayout?.refresh()
+             } catch (e: CancellationException) {
+                 throw e
+             } catch (e: Exception) {
+@@ -1069,17 +1093,57 @@ class WarningActivity : AppCompatActivity() {
+         binding.btnProceed.setText(R.string.proceed)
+     }
+ 
+-    private fun animateLayoutChange() {
++    /**
++     * [revealing]: the wait just ended. The card first resizes, then the new step fades in, so
++     * the reason box does not appear while everything around it still moves.
++     */
++    private fun animateLayoutChange(revealing: Boolean = false) {
+         if (!binding.warningFrame.isLaidOut) return
+-        TransitionManager.beginDelayedTransition(
+-            binding.warningFrame,
++        val transition = if (revealing) {
++            TransitionSet()
++                .setOrdering(TransitionSet.ORDERING_SEQUENTIAL)
++                .addTransition(Fade(Fade.OUT).setDuration(REVEAL_FADE_OUT_MS))
++                .addTransition(ChangeBounds().setDuration(REVEAL_RESIZE_MS).setInterpolator(EMPHASIZED_EASE))
++                .addTransition(Fade(Fade.IN).setDuration(REVEAL_FADE_IN_MS))
++        } else {
+             TransitionSet()
+                 .setOrdering(TransitionSet.ORDERING_TOGETHER)
+                 .addTransition(ChangeBounds())
+                 .addTransition(Fade())
+                 .setDuration(LAYOUT_TRANSITION_MS)
+                 .setInterpolator(EMPHASIZED_EASE)
+-        )
++        }
++        TransitionManager.beginDelayedTransition(binding.warningFrame, transition)
++    }
++
++    /** The breathing circle and the countdown fade and shrink away before the card changes. */
++    private fun fadeOutWaitViews(then: () -> Unit) {
++        val views = listOf(binding.breathCircle, binding.breathCaption, binding.countdownContainer, binding.proceedSeconds)
++            .filter { it.isVisible && it.isLaidOut }
++        if (views.isEmpty()) {
++            then()
++            return
++        }
++        breathAnimator?.pause()
++        var left = views.size
++        views.forEach { view ->
++            val shrink = if (view === binding.breathCircle) 0.6f else 1f
++            view.animate().alpha(0f).scaleX(view.scaleX * shrink).scaleY(view.scaleY * shrink)
++                .setDuration(WAIT_FADE_OUT_MS).setInterpolator(AccelerateDecelerateInterpolator())
++                .withEndAction {
++                    left--
++                    if (left > 0) return@withEndAction
++                    then()
++                    // Gone by now; once the card settled, reset them for a wait that starts again
++                    binding.warningFrame.postDelayed({
++                        views.forEach {
++                            it.alpha = 1f
++                            it.scaleX = 1f
++                            it.scaleY = 1f
++                        }
++                    }, REVEAL_FADE_OUT_MS + REVEAL_RESIZE_MS + REVEAL_FADE_IN_MS + 100L)
++                }.start()
++        }
+     }
+ 
+     // The card rises in first, then the message settles in a beat later so it is what the eye lands on.
+@@ -1507,6 +1571,10 @@ class WarningActivity : AppCompatActivity() {
+         private const val MESSAGE_ENTER_DELAY_MS = 140L
+         private const val MESSAGE_ENTER_MS = 600L
+         private const val LAYOUT_TRANSITION_MS = 320L
++        private const val WAIT_FADE_OUT_MS = 160L
++        private const val REVEAL_FADE_OUT_MS = 60L
++        private const val REVEAL_RESIZE_MS = 220L
++        private const val REVEAL_FADE_IN_MS = 180L
+         private const val MIN_BREATHING_DELAY_MS = 4_000L
+         private const val BREATH_HALF_CYCLE_MS = 4_000L
+         private const val BREATH_SCALE = 1.5f
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningCardLayout.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningCardLayout.kt
+new file mode 100644
+index 00000000..fa8e1a47
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningCardLayout.kt
+@@ -0,0 +1,87 @@
++package neth.iecal.curbox.ui.activity
++
++import android.view.ViewGroup
++import androidx.core.view.isVisible
++import neth.iecal.curbox.data.models.WarningCardConfig
++import neth.iecal.curbox.databinding.DialogWarningOverlayBinding
++
++/**
++ * The warning card's info and its More options panel. The block's chips, the unlock wait
++ * details (on the card or at the top of More options, as the user picked) and the emergency
++ * and "I'm struggling" buttons, which always sit under More options. Each part reports what it
++ * has; [refresh] decides what shows. Main thread.
++ */
++internal class WarningCardLayout(private val binding: DialogWarningOverlayBinding) {
++
++    /** Null until the settings are read, then the details follow it. */
++    var config: WarningCardConfig? = null
++        set(value) {
++            field = value
++            refresh()
++        }
++
++    private var hasWaitsReset = false
++    private var hasNextUnlock = false
++    private var isPanelOpen = false
++
++    init {
++        binding.btnMoreOptions.setOnClickListener { setPanelOpen(true) }
++        binding.btnFewerOptions.setOnClickListener { setPanelOpen(false) }
++    }
++
++    fun setWaitsReset(text: String?) {
++        hasWaitsReset = text != null
++        binding.waitsResetValue.text = text
++        refresh()
++    }
++
++    fun setNextUnlock(text: String?) {
++        hasNextUnlock = text != null
++        binding.nextUnlockValue.text = text
++        refresh()
++    }
++
++    /** The urge surf offer asks for attention, so it opens the panel. */
++    fun openPanel() = setPanelOpen(true)
++
++    fun refresh() {
++        val config = config ?: WarningCardConfig()
++        binding.waitsResetRow.isVisible = hasWaitsReset && config.showWaitsReset
++        binding.nextUnlockRow.isVisible = hasNextUnlock && config.showNextUnlock
++        val hasDetails = binding.waitsResetRow.isVisible || binding.nextUnlockRow.isVisible
++        // Until the settings are read the details wait, so they don't jump between places
++        binding.waitDetails.isVisible = hasDetails && this.config != null
++        placeDetails(onCard = config.detailsOnCard)
++
++        binding.blockChips.isVisible = binding.blockUntil.isVisible || binding.proceedsLeft.isVisible
++
++        val detailsInPanel = !config.detailsOnCard && binding.waitDetails.isVisible
++        val panelHasContent = detailsInPanel || binding.btnEmergency.isVisible ||
++            binding.btnStruggling.isVisible || binding.urgeSurfOffer.isVisible
++        binding.btnMoreOptions.isVisible = panelHasContent && !isPanelOpen
++        binding.moreOptionsPanel.isVisible = panelHasContent && isPanelOpen
++    }
++
++    private fun setPanelOpen(open: Boolean) {
++        isPanelOpen = open
++        refresh()
++    }
++
++    private fun placeDetails(onCard: Boolean) {
++        val details = binding.waitDetails
++        val target: ViewGroup = if (onCard) binding.warningContent else binding.moreOptionsPanel
++        if (details.parent === target) return
++        (details.parent as? ViewGroup)?.removeView(details)
++        if (onCard) {
++            target.addView(details, target.indexOfChild(binding.countdownContainer))
++            details.setPadding(dp(12), 0, dp(12), 0)
++        } else {
++            target.addView(details, 0)
++            details.setPadding(dp(16), dp(8), dp(16), dp(8))
++        }
++        (details.layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin = if (onCard) dp(14) else 0
++    }
++
++    private fun dp(value: Int): Int = (value * binding.root.resources.displayMetrics.density).toInt()
++
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/UnlockGapFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/UnlockGapFragment.kt
+index c1379c2d..a71b306c 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/UnlockGapFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/UnlockGapFragment.kt
+@@ -26,6 +26,7 @@ import neth.iecal.curbox.data.models.GatedSettingsField
+ import neth.iecal.curbox.data.models.UnlockGapConfig
+ import neth.iecal.curbox.data.models.UnlockGapOverlapPrefs
+ import neth.iecal.curbox.data.models.UnlockOverlapMode
++import neth.iecal.curbox.data.models.WarningCardConfig
+ import neth.iecal.curbox.databinding.FragmentUnlockGapBinding
+ import neth.iecal.curbox.utils.DataStoreManager
+ import neth.iecal.curbox.utils.ViewUtils
+@@ -47,6 +48,7 @@ class UnlockGapFragment : Fragment() {
+     private val binding get() = _binding!!
+     private lateinit var dataStore: DataStoreManager
+     private var config = UnlockGapConfig()
++    private var cardConfig = WarningCardConfig()
+     private var isRendering = false
+ 
+     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+@@ -81,6 +83,19 @@ class UnlockGapFragment : Fragment() {
+             requestOverlapUpdate { it.copy(overlapWaitMode = mode.name) }
+         }
+ 
++        binding.radioDetailsPlace.setOnCheckedChangeListener { _, checkedId ->
++            if (isRendering) return@setOnCheckedChangeListener
++            requestCardUpdate { it.copy(detailsOnCard = checkedId != R.id.radio_details_in_more) }
++        }
++        binding.switchShowReset.setOnCheckedChangeListener { _, isChecked ->
++            if (isRendering) return@setOnCheckedChangeListener
++            requestCardUpdate { it.copy(showWaitsReset = isChecked) }
++        }
++        binding.switchShowNext.setOnCheckedChangeListener { _, isChecked ->
++            if (isRendering) return@setOnCheckedChangeListener
++            requestCardUpdate { it.copy(showNextUnlock = isChecked) }
++        }
++
+         binding.btnEmergencySet.setOnClickListener {
+             showSetPasswordDialog { hash -> requestEmergencyUpdate { it.copy(emergencyPasswordHash = hash) } }
+         }
+@@ -105,6 +120,7 @@ class UnlockGapFragment : Fragment() {
+             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                 dataStore.liveAndRequested.collect { settings ->
+                     config = settings.live.unlockGapConfig
++                    cardConfig = settings.live.warningCardConfig
+                     render()
+                 }
+             }
+@@ -124,6 +140,10 @@ class UnlockGapFragment : Fragment() {
+         viewLifecycleOwner.lifecycleScope.launch { dataStore.updateEmergencyUnlock(transform) }
+     }
+ 
++    private fun requestCardUpdate(transform: (WarningCardConfig) -> WarningCardConfig) {
++        viewLifecycleOwner.lifecycleScope.launch { dataStore.updateWarningCardConfig(transform) }
++    }
++
+     private fun requestOverlapUpdate(transform: (UnlockGapOverlapPrefs) -> UnlockGapOverlapPrefs) {
+         viewLifecycleOwner.lifecycleScope.launch { dataStore.updateUnlockOverlap(transform) }
+     }
+@@ -133,6 +153,12 @@ class UnlockGapFragment : Fragment() {
+         isRendering = true
+         renderDayEnds()
+ 
++        binding.radioDetailsPlace.check(
++            if (cardConfig.detailsOnCard) R.id.radio_details_on_card else R.id.radio_details_in_more
++        )
++        binding.switchShowReset.isChecked = cardConfig.showWaitsReset
++        binding.switchShowNext.isChecked = cardConfig.showNextUnlock
++
+         binding.switchHarderWait.isChecked = config.harderWaitOnOverlap
+         binding.groupOverlapMode.isVisible = config.harderWaitOnOverlap
+         val mode = config.overlapMode()
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt b/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
+index 3561124f..4a683ac6 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
+@@ -753,6 +753,10 @@ class DataStoreManager(private val context: Context) {
+         settingsDataStore.updateData { it.copy(urgeSurfConfig = config) }
+     }
+ 
++    suspend fun updateWarningCardConfig(transform: (neth.iecal.curbox.data.models.WarningCardConfig) -> neth.iecal.curbox.data.models.WarningCardConfig) {
++        settingsDataStore.updateData { it.copy(warningCardConfig = transform(it.warningCardConfig)) }
++    }
++
+     suspend fun updateUnlockGapDayEnds(transform: (List<Int>) -> List<Int>) {
+         updateGated(GatedSettingsField.UNLOCK_GAP) {
+             neth.iecal.curbox.data.models.UnlockGapDayEnds(transform(it.unlockGapConfig.dayEndMinutes))
+diff --git a/app/src/main/res/drawable/bg_warning_more_panel.xml b/app/src/main/res/drawable/bg_warning_more_panel.xml
+new file mode 100644
+index 00000000..ea00ad3b
+--- /dev/null
++++ b/app/src/main/res/drawable/bg_warning_more_panel.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
++    <corners android:radius="16dp" />
++    <solid android:color="@android:color/white" />
++</shape>
+diff --git a/app/src/main/res/drawable/ic_warning_chip_clock.xml b/app/src/main/res/drawable/ic_warning_chip_clock.xml
+new file mode 100644
+index 00000000..ee17b338
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_warning_chip_clock.xml
+@@ -0,0 +1,10 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="14dp"
++    android:height="14dp"
++    android:tint="?attr/colorOnSurfaceVariant"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M11.99,2C6.47,2 2,6.48 2,12s4.47,10 9.99,10C17.52,22 22,17.52 22,12S17.52,2 11.99,2zM12,20c-4.42,0 -8,-3.58 -8,-8s3.58,-8 8,-8 8,3.58 8,8 -3.58,8 -8,8zM12.5,7H11v6l5.25,3.15 0.75,-1.23 -4.5,-2.67z" />
++</vector>
+diff --git a/app/src/main/res/drawable/ic_warning_chip_key.xml b/app/src/main/res/drawable/ic_warning_chip_key.xml
+new file mode 100644
+index 00000000..0ee6b7f1
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_warning_chip_key.xml
+@@ -0,0 +1,10 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="14dp"
++    android:height="14dp"
++    android:tint="?attr/colorOnSurfaceVariant"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M12.65,10C11.83,7.67 9.61,6 7,6c-3.31,0 -6,2.69 -6,6s2.69,6 6,6c2.61,0 4.83,-1.67 5.65,-4H17v4h4v-4h2v-4H12.65zM7,14c-1.1,0 -2,-0.9 -2,-2s0.9,-2 2,-2 2,0.9 2,2 -0.9,2 -2,2z" />
++</vector>
+diff --git a/app/src/main/res/layout/dialog_warning_overlay.xml b/app/src/main/res/layout/dialog_warning_overlay.xml
+index 0ac0682a..eff6cf4a 100644
+--- a/app/src/main/res/layout/dialog_warning_overlay.xml
++++ b/app/src/main/res/layout/dialog_warning_overlay.xml
+@@ -55,11 +55,23 @@
+                     android:layout_height="40dp"
+                     android:layout_gravity="center_horizontal"
+                     android:layout_marginTop="8dp"
+-                    android:layout_marginBottom="20dp"
++                    android:layout_marginBottom="8dp"
+                     android:background="@drawable/bg_warning_icon_circle"
+                     android:backgroundTint="?attr/colorSecondaryContainer"
+                     android:importantForAccessibility="no" />
+ 
++                <TextView
++                    android:id="@+id/breath_caption"
++                    style="@style/TextAppearance.Material3.BodyLarge"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginBottom="12dp"
++                    android:gravity="center"
++                    android:text="@string/warning_breathe_in"
++                    android:textColor="?attr/colorOnSurfaceVariant"
++                    android:visibility="gone"
++                    tools:visibility="visible" />
++
+                 <TextView
+                     android:id="@+id/warning_msg"
+                     style="@style/TextAppearance.Material3.HeadlineMedium"
+@@ -74,58 +86,133 @@
+ 
+                 <TextView
+                     android:id="@+id/block_info"
+-                    style="@style/TextAppearance.Material3.BodyMedium"
+-                    android:layout_width="match_parent"
+-                    android:layout_height="wrap_content"
+-                    android:layout_marginTop="8dp"
+-                    android:gravity="center"
+-                    android:paddingHorizontal="8dp"
+-                    android:textColor="?attr/colorOnSurfaceVariant"
+-                    android:visibility="gone"
+-                    tools:text="Work · usage resets in 3 hr 10 mins · waits reset in 5 hr 40 mins"
+-                    tools:visibility="visible" />
+-
+-                <TextView
+-                    android:id="@+id/breath_caption"
+-                    style="@style/TextAppearance.Material3.BodyLarge"
++                    style="@style/TextAppearance.Material3.LabelMedium"
+                     android:layout_width="match_parent"
+                     android:layout_height="wrap_content"
+                     android:layout_marginTop="12dp"
+                     android:gravity="center"
+-                    android:text="@string/warning_breathe_in"
++                    android:letterSpacing="0.06"
++                    android:paddingHorizontal="8dp"
++                    android:textAllCaps="true"
+                     android:textColor="?attr/colorOnSurfaceVariant"
+                     android:visibility="gone"
++                    tools:text="Work · usage resets in 3 hr 10 mins"
+                     tools:visibility="visible" />
+ 
+-                <TextView
+-                    android:id="@+id/proceeds_left"
+-                    style="@style/TextAppearance.Material3.LabelLarge"
++                <LinearLayout
++                    android:id="@+id/block_chips"
+                     android:layout_width="wrap_content"
+                     android:layout_height="wrap_content"
+                     android:layout_gravity="center_horizontal"
+-                    android:layout_marginTop="16dp"
+-                    android:background="@drawable/bg_warning_pill"
+-                    android:backgroundTint="?attr/colorSurfaceContainerHighest"
++                    android:layout_marginTop="8dp"
+                     android:gravity="center"
+-                    android:paddingHorizontal="14dp"
+-                    android:paddingVertical="6dp"
+-                    android:textColor="?attr/colorOnSurfaceVariant"
++                    android:orientation="horizontal"
+                     android:visibility="gone"
+-                    tools:text="You have 1 of 2 opens left"
+-                    tools:visibility="visible" />
++                    tools:visibility="visible">
+ 
+-                <TextView
+-                    android:id="@+id/unlock_gap_next"
+-                    style="@style/TextAppearance.Material3.BodySmall"
++                    <TextView
++                        android:id="@+id/block_until"
++                        style="@style/TextAppearance.Material3.LabelMedium"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:layout_marginHorizontal="3dp"
++                        android:background="@drawable/bg_warning_pill"
++                        android:backgroundTint="?attr/colorSurfaceContainerHighest"
++                        android:drawableStart="@drawable/ic_warning_chip_clock"
++                        android:drawablePadding="6dp"
++                        android:gravity="center"
++                        android:paddingHorizontal="12dp"
++                        android:paddingVertical="5dp"
++                        android:textColor="?attr/colorOnSurfaceVariant"
++                        android:visibility="gone"
++                        tools:text="Until 10:00 PM"
++                        tools:visibility="visible" />
++
++                    <TextView
++                        android:id="@+id/proceeds_left"
++                        style="@style/TextAppearance.Material3.LabelMedium"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:layout_marginHorizontal="3dp"
++                        android:background="@drawable/bg_warning_pill"
++                        android:backgroundTint="?attr/colorSurfaceContainerHighest"
++                        android:drawableStart="@drawable/ic_warning_chip_key"
++                        android:drawablePadding="6dp"
++                        android:gravity="center"
++                        android:paddingHorizontal="12dp"
++                        android:paddingVertical="5dp"
++                        android:textColor="?attr/colorOnSurfaceVariant"
++                        android:visibility="gone"
++                        tools:text="2 of 2 opens left"
++                        tools:visibility="visible" />
++                </LinearLayout>
++
++
++
++
++                <LinearLayout
++                    android:id="@+id/wait_details"
+                     android:layout_width="match_parent"
+                     android:layout_height="wrap_content"
+-                    android:layout_marginTop="12dp"
+-                    android:gravity="center"
+-                    android:paddingHorizontal="8dp"
+-                    android:textColor="?attr/colorOnSurfaceVariant"
++                    android:layout_marginTop="14dp"
++                    android:orientation="vertical"
++                    android:paddingHorizontal="12dp"
+                     android:visibility="gone"
+-                    tools:text="Next time: 4:00 cooldown after this unlock ends, then 2:30 before Proceed."
+-                    tools:visibility="visible" />
++                    tools:visibility="visible">
++
++                    <LinearLayout
++                        android:id="@+id/waits_reset_row"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:orientation="horizontal"
++                        android:visibility="gone"
++                        tools:visibility="visible">
++
++                        <TextView
++                            style="@style/TextAppearance.Material3.BodySmall"
++                            android:layout_width="wrap_content"
++                            android:layout_height="wrap_content"
++                            android:text="@string/warning_waits_reset_label"
++                            android:textColor="?attr/colorOnSurfaceVariant" />
++
++                        <TextView
++                            android:id="@+id/waits_reset_value"
++                            style="@style/TextAppearance.Material3.BodySmall"
++                            android:layout_width="0dp"
++                            android:layout_height="wrap_content"
++                            android:layout_marginStart="12dp"
++                            android:layout_weight="1"
++                            android:textColor="?attr/colorOnSurface"
++                            tools:text="10:00 PM, when this block ends" />
++                    </LinearLayout>
++
++                    <LinearLayout
++                        android:id="@+id/next_unlock_row"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:layout_marginTop="4dp"
++                        android:orientation="horizontal"
++                        android:visibility="gone"
++                        tools:visibility="visible">
++
++                        <TextView
++                            style="@style/TextAppearance.Material3.BodySmall"
++                            android:layout_width="wrap_content"
++                            android:layout_height="wrap_content"
++                            android:text="@string/warning_next_unlock_label"
++                            android:textColor="?attr/colorOnSurfaceVariant" />
++
++                        <TextView
++                            android:id="@+id/next_unlock_value"
++                            style="@style/TextAppearance.Material3.BodySmall"
++                            android:layout_width="0dp"
++                            android:layout_height="wrap_content"
++                            android:layout_marginStart="12dp"
++                            android:layout_weight="1"
++                            android:textColor="?attr/colorOnSurface"
++                            tools:text="10 min cooldown, then 12 min wait" />
++                    </LinearLayout>
++                </LinearLayout>
+ 
+                 <LinearLayout
+                     android:id="@+id/countdown_container"
+@@ -202,7 +289,7 @@
+ 
+                 <TextView
+                     android:id="@+id/proceed_seconds"
+-                    style="@style/TextAppearance.Material3.BodyMedium"
++                    style="@style/TextAppearance.Material3.BodySmall"
+                     android:layout_width="match_parent"
+                     android:layout_height="wrap_content"
+                     android:layout_marginTop="16dp"
+@@ -381,40 +468,77 @@
+                     android:text="@string/warning_lost_unlock_method"
+                     android:visibility="gone" />
+ 
++
++
++
+                 <Button
+-                    android:id="@+id/btn_emergency"
++                    android:id="@+id/btn_more_options"
+                     style="@style/Widget.Material3.Button.TextButton"
+                     android:layout_width="match_parent"
+                     android:layout_height="wrap_content"
+-                    android:layout_marginStart="8dp"
+-                    android:layout_marginEnd="8dp"
+-                    android:layout_marginBottom="8dp"
+-                    android:visibility="gone"
+-                    tools:text="Emergency unlock (1 left today)" />
+-
+-                <TextView
+-                    android:id="@+id/urge_surf_offer"
+-                    style="@style/TextAppearance.Material3.BodyMedium"
+-                    android:layout_width="match_parent"
+-                    android:layout_height="wrap_content"
+-                    android:layout_marginStart="16dp"
+-                    android:layout_marginEnd="16dp"
+-                    android:gravity="center"
+-                    android:text="@string/urge_surf_repeated_blocks"
++                    android:layout_marginHorizontal="8dp"
++                    android:text="@string/warning_more_options"
+                     android:textColor="?attr/colorOnSurfaceVariant"
+-                    android:visibility="gone" />
++                    android:visibility="gone"
++                    tools:visibility="visible" />
+ 
+-                <Button
+-                    android:id="@+id/btn_struggling"
+-                    style="@style/Widget.Material3.Button.TextButton"
++                <LinearLayout
++                    android:id="@+id/more_options_panel"
+                     android:layout_width="match_parent"
+                     android:layout_height="wrap_content"
+-                    android:layout_marginStart="8dp"
+-                    android:layout_marginEnd="8dp"
++                    android:layout_marginHorizontal="8dp"
++                    android:layout_marginTop="4dp"
+                     android:layout_marginBottom="8dp"
+-                    android:text="@string/urge_surf_struggling"
+-                    android:visibility="gone" />
++                    android:background="@drawable/bg_warning_more_panel"
++                    android:backgroundTint="?attr/colorSurfaceContainerHighest"
++                    android:orientation="vertical"
++                    android:paddingVertical="4dp"
++                    android:visibility="gone">
+ 
++                    <Button
++                        android:id="@+id/btn_emergency"
++                        style="@style/Widget.Material3.Button.TextButton"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:layout_marginStart="8dp"
++                        android:layout_marginEnd="8dp"
++                        android:gravity="start|center_vertical"
++                        android:visibility="gone"
++                        tools:text="Emergency unlock (1 left today)" />
++
++                    <TextView
++                        android:id="@+id/urge_surf_offer"
++                        style="@style/TextAppearance.Material3.BodyMedium"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:layout_marginStart="16dp"
++                        android:layout_marginTop="8dp"
++                        android:layout_marginEnd="16dp"
++                        android:gravity="start"
++                        android:text="@string/urge_surf_repeated_blocks"
++                        android:textColor="?attr/colorOnSurfaceVariant"
++                        android:visibility="gone" />
++
++                    <Button
++                        android:id="@+id/btn_struggling"
++                        style="@style/Widget.Material3.Button.TextButton"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:layout_marginStart="8dp"
++                        android:layout_marginEnd="8dp"
++                        android:gravity="start|center_vertical"
++                        android:text="@string/urge_surf_struggling"
++                        android:visibility="gone" />
++
++                    <Button
++                        android:id="@+id/btn_fewer_options"
++                        style="@style/Widget.Material3.Button.TextButton"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:layout_marginHorizontal="8dp"
++                        android:text="@string/warning_fewer_options"
++                        android:textColor="?attr/colorOnSurfaceVariant" />
++                </LinearLayout>
+                 </LinearLayout>
+             </com.google.android.material.card.MaterialCardView>
+         </androidx.constraintlayout.widget.ConstraintLayout>
+diff --git a/app/src/main/res/layout/fragment_unlock_gap.xml b/app/src/main/res/layout/fragment_unlock_gap.xml
+index 585d7e3d..c38dca85 100644
+--- a/app/src/main/res/layout/fragment_unlock_gap.xml
++++ b/app/src/main/res/layout/fragment_unlock_gap.xml
+@@ -306,5 +306,70 @@
+             android:layout_width="match_parent"
+             android:layout_height="wrap_content"
+             android:layout_marginTop="8dp" />
++
++        <com.google.android.material.card.MaterialCardView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="16dp"
++            android:layout_marginBottom="24dp"
++            app:cardBackgroundColor="?attr/colorSurfaceContainer"
++            app:cardCornerRadius="20dp"
++            app:cardElevation="0dp"
++            app:strokeWidth="0dp">
++
++            <LinearLayout
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:orientation="vertical"
++                android:padding="20dp">
++
++                <TextView
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:text="@string/warning_card_title"
++                    android:textAppearance="@style/TextAppearance.Material3.TitleMedium"
++                    android:textColor="?attr/colorOnSurface" />
++
++                <TextView
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="4dp"
++                    android:text="@string/warning_card_desc"
++                    android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
++                    android:textColor="?attr/colorOnSurfaceVariant" />
++
++                <RadioGroup
++                    android:id="@+id/radio_details_place"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="8dp">
++
++                    <com.google.android.material.radiobutton.MaterialRadioButton
++                        android:id="@+id/radio_details_on_card"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:text="@string/warning_card_details_on_card" />
++
++                    <com.google.android.material.radiobutton.MaterialRadioButton
++                        android:id="@+id/radio_details_in_more"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:text="@string/warning_card_details_in_more" />
++                </RadioGroup>
++
++                <com.google.android.material.materialswitch.MaterialSwitch
++                    android:id="@+id/switch_show_reset"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="8dp"
++                    android:text="@string/warning_card_show_reset" />
++
++                <com.google.android.material.materialswitch.MaterialSwitch
++                    android:id="@+id/switch_show_next"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:text="@string/warning_card_show_next" />
++            </LinearLayout>
++        </com.google.android.material.card.MaterialCardView>
+     </LinearLayout>
+ </androidx.core.widget.NestedScrollView>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 0a38a146..8ee318a3 100755
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -2256,6 +2256,23 @@
+     <string name="warning_unlock_entry_wait">Wait %1$s before Proceed. You can get in at %2$s.</string>
+     <string name="warning_unlock_next">Next time: %1$s cooldown after this unlock ends, then %2$s before Proceed.</string>
+     <string name="warning_unlock_next_no_cooldown">Next time: %1$s before Proceed.</string>
++    <string name="warning_ready_at">You can get in at %1$s</string>
++    <string name="warning_proceeds_left_chip">%1$d of %2$d opens left</string>
++    <string name="warning_block_until">Until %1$s</string>
++    <string name="warning_waits_reset_label">Waits reset</string>
++    <string name="warning_next_unlock_label">Next unlock</string>
++    <string name="warning_waits_reset_value_block_end">%1$s, when this block ends</string>
++    <string name="warning_next_unlock_value">%1$s cooldown, then %2$s wait</string>
++    <string name="warning_next_unlock_value_no_cooldown">%1$s wait</string>
++    <string name="warning_minutes_short">%1$d min</string>
++    <string name="warning_more_options">More options</string>
++    <string name="warning_fewer_options">Fewer options</string>
++    <string name="warning_card_title">On the warning screen</string>
++    <string name="warning_card_desc">How the warning shows when waits start over and what your next unlock will cost. Emergency unlock and I\'m struggling are always under More options.</string>
++    <string name="warning_card_details_on_card">Show these on the card</string>
++    <string name="warning_card_details_in_more">Keep them under More options</string>
++    <string name="warning_card_show_reset">Show when waits reset</string>
++    <string name="warning_card_show_next">Show the next unlock</string>
+     <string name="timeline_title">Unlock timeline</string>
+     <string name="timeline_legend_free">Free use</string>
+     <string name="timeline_legend_cooldown">Cooldown</string>
+-- 
+2.43.0
+
