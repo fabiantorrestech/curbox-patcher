@@ -1,4 +1,4 @@
-From 4c8214773007811474373efbfb664c7376bc9caa Mon Sep 17 00:00:00 2001
+From 1cb8a5fcf1364a4d60cdf0cfdd9b422f81b32503 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Tue, 15 Dec 2026 01:12:49 -0600
 Subject: [PATCH] feat(app blocker): one unlock wait (cooldown + growing wait),
@@ -64,9 +64,9 @@ unlock. No database change.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../neth/iecal/curbox/blockers/AppBlocker.kt  | 104 +++-
+ .../neth/iecal/curbox/blockers/AppBlocker.kt  | 108 ++++-
  .../iecal/curbox/blockers/AppGroupOverlap.kt  |  13 +-
- .../iecal/curbox/blockers/KeywordBlocker.kt   |  40 +-
+ .../iecal/curbox/blockers/KeywordBlocker.kt   |  41 +-
  .../curbox/blockers/UnlockWaitTracker.kt      | 141 ++++++
  .../neth/iecal/curbox/data/models/Settings.kt |   4 +-
  .../data/models/SettingsChangeDelayConfig.kt  |   6 +-
@@ -105,7 +105,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../curbox/data/models/UnlockWaitPlanTest.kt  | 161 +++++++
  .../curbox/data/models/UnlockWaitResetTest.kt | 117 +++++
  .../iecal/curbox/utils/UnlockWaitRulesTest.kt | 215 +++++++++
- 41 files changed, 3707 insertions(+), 59 deletions(-)
+ 41 files changed, 3711 insertions(+), 60 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/UnlockWaitTracker.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/data/models/UnlockGapConfig.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/hardcoded/TransientSystemPackages.kt
@@ -126,7 +126,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 app/src/test/java/neth/iecal/curbox/utils/UnlockWaitRulesTest.kt
 
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
-index 7ef2f692..56ef15a8 100644
+index a75030ce..6a7201c5 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
 @@ -28,7 +28,11 @@ import neth.iecal.curbox.R
@@ -152,7 +152,7 @@ index 7ef2f692..56ef15a8 100644
      private lateinit var usageStats : UsageStatsHelper
      private var lastPackage = ""
      private lateinit var service: BaseBlockingService
-@@ -291,7 +299,11 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -300,7 +308,11 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
              packageName == permissionDialogPackage ||
              packageName in ignoredApps || packageName in ghostApps
          ) return
@@ -165,7 +165,7 @@ index 7ef2f692..56ef15a8 100644
      }
  
      /**
-@@ -306,7 +318,10 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -315,7 +327,10 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
              .map(AppGroupEntry::groupId)
              .distinct()
              .filter(cooldownGroupsList::containsKey)
@@ -177,7 +177,7 @@ index 7ef2f692..56ef15a8 100644
      }
  
      // All senders are in this app, including its other processes (the same UID).
-@@ -339,6 +354,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -348,6 +363,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
              notificationManager = TimerNotification(service, TIMER_NOTIFICATION_ID)
          }
          prefs = service.getSharedPreferences("app_blocker_prefs", Context.MODE_PRIVATE)
@@ -185,7 +185,7 @@ index 7ef2f692..56ef15a8 100644
          usageStats = UsageStatsHelper(service)
          loadPersistedData()
  
-@@ -351,6 +367,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -360,6 +376,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
          settingsJob = CoroutineScope(Dispatchers.IO).launch {
              service.dataStoreManager.settings.collectLatest { settings ->
                  Log.d("AppBlocker", "Settings updated, groups count: ${settings.blockedAppGroups.size}")
@@ -193,10 +193,10 @@ index 7ef2f692..56ef15a8 100644
  
                  val newBlockedAppsList = ConcurrentHashMap<String, MutableList<AppGroupEntry>>()
                  val groups = neth.iecal.curbox.utils.LaunchableApps.effectiveGroups(
-@@ -381,7 +398,9 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -393,7 +410,9 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+                 quickBrowser.groupConfigs = groups.associate {
+                     it.id to if (it.allAppsExcept.enabled) it.quickBrowser.copy(isEnabled = false) else it.quickBrowser
                  }
- 
-                 quickBrowser.groupConfigs = groups.associate { it.id to it.quickBrowser }
 -                ghostApps = GhostAppDetector.ignorableGhostApps(service, settings.ghostAppsConfig)
 +                // The share sheet and permission dialog are not leaving the app either.
 +                ghostApps = GhostAppDetector.ignorableGhostApps(service, settings.ghostAppsConfig) +
@@ -204,7 +204,7 @@ index 7ef2f692..56ef15a8 100644
                  allAppsExceptGroupIds = groups.filter { it.allAppsExcept.enabled }.map { it.id }.toSet()
                  onEachOpenGroupIds = groups
                      .filter { it.warningScreenConfig.isOnOpenConfig }
-@@ -432,10 +451,15 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -444,10 +463,15 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
              currentTimeMillis + durationMillis
          }
  
@@ -221,7 +221,7 @@ index 7ef2f692..56ef15a8 100644
          }
          showNextCooldownNotification()
      }
-@@ -444,16 +468,34 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -456,16 +480,34 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
          groupId: String,
          leaderIsOnOpen: Boolean,
          unlockMillis: Long,
@@ -257,7 +257,17 @@ index 7ef2f692..56ef15a8 100644
      private fun getUsageLimitForToday(config: AppUsageConfig): Long {
          return if (config.isDailyUniform) {
              config.uniformLimit
-@@ -675,7 +717,10 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -680,14 +722,19 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+         val (unlocked, blocked) = restricting.partition { isGroupInCooldown(it.groupId, now) }
+         val leader = AppGroupOverlap.leader((blocked + blockedEntry).map { it.toOverlapGroup(now) })
+         // An unlock that ends before this one would interrupt it, so it is renewed along with it.
++        // A group with unlock waits is not: renewing it would skip its cooldown and its wait.
+         val endingSoon = unlocked.filter {
+-            (cooldownGroupsList[it.groupId] ?: now) - now < leader.warning.timeInterval
++            (cooldownGroupsList[it.groupId] ?: now) - now < leader.warning.timeInterval &&
++                !it.warningConfig.isUnlockGapEnabled
+         }
+         val others = (blocked + blockedEntry + endingSoon)
              .filter { it.groupId != leader.id }
              .map { it.toOverlapGroup(now) }
          val warning = AppGroupOverlap.combine(leader, others)
@@ -269,7 +279,7 @@ index 7ef2f692..56ef15a8 100644
      }
  
      private fun AppGroupEntry.toOverlapGroup(now: Long): AppGroupOverlap.Group {
-@@ -683,7 +728,46 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -695,7 +742,46 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
          return AppGroupOverlap.Group(
              id = groupId,
              warning = warningConfig,
@@ -317,7 +327,7 @@ index 7ef2f692..56ef15a8 100644
          )
      }
  
-@@ -691,7 +775,8 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -703,7 +789,8 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
          packageName: String,
          groupId: String,
          warningConfig: AppBlockerWarningScreenConfig,
@@ -327,7 +337,7 @@ index 7ef2f692..56ef15a8 100644
      ) {
          // The app may come back during the cooldown and then send no more events.
          setUpForcedRefreshChecker("blocked:$packageName", System.currentTimeMillis() + BLOCK_RECHECK_MS)
-@@ -742,6 +827,9 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -754,6 +841,9 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
                          "warning_config",
                          Gson().toJson(warningConfig)
                      )
@@ -376,7 +386,7 @@ index 073f306d..e2406693 100644
  
          val all = (covered + leader).map { it.warning }
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt
-index 91a0a0d5..81994417 100644
+index 91a0a0d5..d3e519f7 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/KeywordBlocker.kt
 @@ -38,6 +38,8 @@ import neth.iecal.curbox.data.db.WebsiteStatsEntity
@@ -398,7 +408,7 @@ index 91a0a0d5..81994417 100644
  
      fun compileKeywords(keywords: Collection<String>): CompiledKeywords =
          KeywordMatcher.compileKeywords(keywords)
-@@ -321,6 +326,19 @@ class KeywordBlocker : BaseBlocker() {
+@@ -321,6 +326,20 @@ class KeywordBlocker : BaseBlocker() {
                  putExtra("mode", Constants.WARNING_SCREEN_MODE_KEYWORD_BLOCKER)
                  putExtra("result_id", group.id)
                  putExtra("warning_config", Gson().toJson(group.warningScreenConfig))
@@ -412,13 +422,14 @@ index 91a0a0d5..81994417 100644
 +                        emptyList()
 +                    },
 +                    UnlockOverlapMode.LONGEST,
-+                    0,
++                    // Without unlock waits the group's own wait before Proceed still holds.
++                    group.warningScreenConfig.proceedDelayInSecs,
 +                    unlockWaits.emergencyUnlocksLeft(now, gapConfig)
 +                )
              }
              service.startActivity(intent)
          }, 300)
-@@ -424,6 +442,7 @@ class KeywordBlocker : BaseBlocker() {
+@@ -424,6 +443,7 @@ class KeywordBlocker : BaseBlocker() {
          if (!::notificationManager.isInitialized) {
              notificationManager = TimerNotification(service, COOLDOWN_NOTIFICATION_ID)
          }
@@ -426,7 +437,7 @@ index 91a0a0d5..81994417 100644
          loadPersistedData()
  
          if (!watchSettings) return
-@@ -431,6 +450,7 @@ class KeywordBlocker : BaseBlocker() {
+@@ -431,6 +451,7 @@ class KeywordBlocker : BaseBlocker() {
          configJob?.cancel()
          configJob = blockerScope.launch {
              service.dataStoreManager.settings.collectLatest { settings ->
@@ -434,7 +445,7 @@ index 91a0a0d5..81994417 100644
                  val keywordConfig = settings.keywordBlockerConfig
                  isUnsupportedBrowserBlockingOn =
                      keywordConfig.isActive && keywordConfig.blockAllExceptSupported
-@@ -527,8 +547,24 @@ class KeywordBlocker : BaseBlocker() {
+@@ -527,8 +548,24 @@ class KeywordBlocker : BaseBlocker() {
          val groupId = intent.getStringExtra("result_id") ?: return
          val duration = intent.getLongExtra("selected_time", 120000L)
          if (duration <= 0L) return

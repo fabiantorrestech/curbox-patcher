@@ -1,4 +1,4 @@
-From 0892fdc46b36c1af5347c51bdaa05799718992d1 Mon Sep 17 00:00:00 2001
+From 13c2854893033cced6565040d8f76ba682054a3d Mon Sep 17 00:00:00 2001
 From: fab <46858378+fabiantorrestech@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 01:01:48 -0600
 Subject: [PATCH] feat(notifications): notification filter that keeps a list of
@@ -34,7 +34,7 @@ version. Curbox's "clear usage history" and its backups do not include it.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  app/src/main/AndroidManifest.xml              |  20 +
- .../curbox/blockers/NotificationFilter.kt     | 680 ++++++++++++++++++
+ .../curbox/blockers/NotificationFilter.kt     | 679 ++++++++++++++++++
  .../blockers/NotificationFilterBlockedNow.kt  |  76 ++
  .../blockers/NotificationFilterRules.kt       |  89 +++
  .../NotificationFilterDatabase.kt             | 182 +++++
@@ -83,7 +83,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../NotificationFilterBlockedNowTest.kt       | 162 +++++
  .../blockers/NotificationFilterRulesTest.kt   | 221 ++++++
  .../models/NotificationFilterConfigTest.kt    |  64 ++
- 50 files changed, 4820 insertions(+), 4 deletions(-)
+ 50 files changed, 4819 insertions(+), 4 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/NotificationFilterBlockedNow.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/NotificationFilterRules.kt
@@ -166,10 +166,10 @@ index 98c8f338..dab898d4 100644
              android:exported="false"
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt b/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt
 new file mode 100644
-index 00000000..65b272d0
+index 00000000..fd99fb77
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/NotificationFilter.kt
-@@ -0,0 +1,680 @@
+@@ -0,0 +1,679 @@
 +package neth.iecal.curbox.blockers
 +
 +import android.app.Activity
@@ -541,13 +541,12 @@ index 00000000..65b272d0
 +            updatedAtMs = now
 +        )
 +        writesInFlight.incrementAndGet()
-+        scope.launch {
++        // On the IO pool from the start, so a process stop waiting on the main thread can't hold it up.
++        scope.launch(Dispatchers.IO) {
 +            try {
-+                withContext(Dispatchers.IO) {
-+                    dao.upsertStrip(entry)
-+                    // A copy not refreshed for two snoozes means the app took its notification away.
-+                    dao.pruneStrip(now - 2 * ONGOING_SNOOZE_MS - 60_000L)
-+                }
++                dao.upsertStrip(entry)
++                // A copy not refreshed for two snoozes means the app took its notification away.
++                dao.pruneStrip(now - 2 * ONGOING_SNOOZE_MS - 60_000L)
 +            } catch (e: CancellationException) {
 +                throw e
 +            } catch (e: Exception) {
@@ -583,9 +582,9 @@ index 00000000..65b272d0
 +            postedAtMs = sbn.postTime
 +        )
 +        writesInFlight.incrementAndGet()
-+        scope.launch {
++        scope.launch(Dispatchers.IO) {
 +            try {
-+                withContext(Dispatchers.IO) { dao.upsertFiltered(entry) }
++                dao.upsertFiltered(entry)
 +            } catch (e: CancellationException) {
 +                throw e
 +            } catch (e: Exception) {

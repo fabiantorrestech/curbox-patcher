@@ -1,4 +1,4 @@
-From 035dbe3beeaa630060f0e1b8710941c97168b3b7 Mon Sep 17 00:00:00 2001
+From da19102e2215a41543678b1d90001cfe8b8a9cc5 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Tue, 15 Dec 2026 01:00:49 -0600
 Subject: [PATCH] Let blocked browsers open quick windows and web apps
@@ -28,13 +28,13 @@ Curbox 8, so the web app switch now covers Firefox web apps and the rest.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../neth/iecal/curbox/blockers/AppBlocker.kt  |  34 +++-
+ .../neth/iecal/curbox/blockers/AppBlocker.kt  |  46 +++++-
  .../iecal/curbox/blockers/QuickBrowserGate.kt |  58 +++++++
  .../curbox/blockers/QuickBrowserScreens.kt    | 138 ++++++++++++++++
  .../curbox/blockers/QuickBrowserTracker.kt    | 138 ++++++++++++++++
  .../iecal/curbox/data/models/AppBlocker.kt    |   1 +
  .../curbox/data/models/QuickBrowserConfig.kt  |  46 ++++++
- .../hardcoded/QuickBrowserActivities.kt       |  37 +++++
+ .../hardcoded/QuickBrowserActivities.kt       |  41 +++++
  .../appBlocker/CreateAppGroupFragment.kt      |   7 +-
  .../appBlocker/QuickBrowserRow.kt             | 132 +++++++++++++++
  .../iecal/curbox/ui/views/QuickBrowserText.kt |  46 ++++++
@@ -48,7 +48,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../curbox/blockers/QuickBrowserGateTest.kt   |  76 +++++++++
  .../blockers/QuickBrowserScreensTest.kt       | 152 ++++++++++++++++++
  .../data/models/QuickBrowserConfigTest.kt     |  91 +++++++++++
- 20 files changed, 1100 insertions(+), 5 deletions(-)
+ 20 files changed, 1116 insertions(+), 5 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserGate.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserScreens.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/QuickBrowserTracker.kt
@@ -63,7 +63,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 app/src/test/java/neth/iecal/curbox/data/models/QuickBrowserConfigTest.kt
 
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
-index 9e293656..7ef2f692 100644
+index 0233abb7..a75030ce 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
 @@ -143,6 +143,8 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
@@ -86,7 +86,7 @@ index 9e293656..7ef2f692 100644
              return
          }
          // A ghost app's blip does not end the app in use, unless the ghost is blocked itself.
-@@ -167,6 +171,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -167,9 +171,12 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
          clearFinishedOnEachOpenSessions(packageName)
  
          val now = System.currentTimeMillis()
@@ -94,31 +94,50 @@ index 9e293656..7ef2f692 100644
          usageDeadline = null
  
          blockedAppsList[packageName]?.let { entries ->
-@@ -186,6 +191,11 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
++            // A group still telling browser screens apart must not hold up a group that blocks fully.
++            var waitingForScreen = false
+             for (entry in entries) {
+                 if (!entry.warningConfig.isOnOpenConfig ||
+                     isGroupInCooldown(entry.groupId, now)
+@@ -186,6 +193,14 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
                      }
                      continue
                  }
 +                when (quickBrowserDecision(entry, packageName, now)) {
 +                    QuickBrowserDecision.LET_THROUGH -> continue
-+                    QuickBrowserDecision.WAIT -> return
++                    QuickBrowserDecision.WAIT -> {
++                        waitingForScreen = true
++                        continue
++                    }
 +                    QuickBrowserDecision.APPLY_RULES -> Unit
 +                }
  
                  notificationManager.stopTimer()
                  showGroupWarning(packageName, entry, now)
-@@ -214,6 +224,11 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -214,6 +229,14 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
                      }
                      continue
                  }
 +                when (quickBrowserDecision(entry, packageName, now)) {
 +                    QuickBrowserDecision.LET_THROUGH -> continue
-+                    QuickBrowserDecision.WAIT -> return
++                    QuickBrowserDecision.WAIT -> {
++                        waitingForScreen = true
++                        continue
++                    }
 +                    QuickBrowserDecision.APPLY_RULES -> Unit
 +                }
  
                  val currentUsage = runBlocking {
                      GroupUsage.between(
-@@ -260,6 +275,15 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -239,6 +262,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+                     activeWindow.endMs
+                 )
+             }
++            if (waitingForScreen) return
+ 
+             if (minRemaining != Long.MAX_VALUE) {
+                 usageDeadline = UsageDeadline(packageName, now + minRemaining)
+@@ -260,6 +284,15 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
          lastPackage = packageName
      }
  
@@ -134,15 +153,18 @@ index 9e293656..7ef2f692 100644
      /** The home screen also shows briefly before the warning appears, which is not leaving it. */
      private fun forgetWarningIfUserLeft(packageName: String) {
          val warning = shownWarning ?: return
-@@ -356,6 +380,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -356,6 +389,10 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
                      }
                  }
  
-+                quickBrowser.groupConfigs = groups.associate { it.id to it.quickBrowser }
++                // An "all apps except" group has no quick window row in its editor, so it never lets them through.
++                quickBrowser.groupConfigs = groups.associate {
++                    it.id to if (it.allAppsExcept.enabled) it.quickBrowser.copy(isEnabled = false) else it.quickBrowser
++                }
                  ghostApps = GhostAppDetector.ignorableGhostApps(service, settings.ghostAppsConfig)
                  allAppsExceptGroupIds = groups.filter { it.allAppsExcept.enabled }.map { it.id }.toSet()
                  onEachOpenGroupIds = groups
-@@ -502,7 +527,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -502,7 +539,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
      fun onSuspendedAppOpened(packageName: String): Boolean {
          val now = System.currentTimeMillis()
          val entry = blockedAppsList[packageName]?.firstOrNull { entry ->
@@ -151,7 +173,7 @@ index 9e293656..7ef2f692 100644
          } ?: return false
          lastPackage = ""
          showGroupWarning(packageName, entry, now)
-@@ -535,7 +560,9 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -535,7 +572,9 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
                              val schedule = entry.config.schedule
                              val change = schedule.activeWindow(now)?.endMs ?: schedule.nextChangeAfter(now)
                              if (change != null && change > now) nextCheck = minOf(nextCheck, change)
@@ -162,7 +184,7 @@ index 9e293656..7ef2f692 100644
                          }
                      }
                      handler.removeCallbacks(suspensionRefresh)
-@@ -636,6 +663,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+@@ -636,6 +675,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
              blockedAppsList[packageName].orEmpty()
                  .distinctBy { it.groupId }
                  .filter { it.groupId != blockedEntry.groupId && isEntryRestricting(it, now) }
@@ -588,10 +610,10 @@ index 00000000..84cedcdf
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/hardcoded/QuickBrowserActivities.kt b/app/src/main/java/neth/iecal/curbox/hardcoded/QuickBrowserActivities.kt
 new file mode 100644
-index 00000000..1e017990
+index 00000000..ef85bc0d
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/hardcoded/QuickBrowserActivities.kt
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,41 @@
 +package neth.iecal.curbox.hardcoded
 +
 +/*
@@ -604,6 +626,8 @@ index 00000000..1e017990
 +    "org.chromium.chrome.browser.ChromeTabbedActivity",
 +    "org.chromium.chrome.browser.ChromeTabbedActivity2",
 +    "org.mozilla.fenix.HomeActivity",
++    // An installed web app Curbox 8 couldn't tell apart shows as the browser, so it follows its rules
++    "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
 +)
 +
 +/** Quick windows another app opens, for example to sign in (Custom Tabs). */
@@ -612,10 +636,12 @@ index 00000000..1e017990
 +    "org.chromium.chrome.browser.customtabs.TranslucentCustomTabActivity",
 +)
 +
-+/** Installed web app windows. */
++/**
++ * Home screen shortcut windows. Installed (WebAPK) web apps are not here: Curbox 8 counts them as
++ * their own apps, and one it can't tell apart is treated as the full browser above.
++ */
 +val WEB_APP_ACTIVITIES = setOf(
 +    "org.chromium.chrome.browser.webapps.WebappActivity",
-+    "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
 +)
 +
 +/** Firefox shows quick windows and installed web apps in this one screen. */

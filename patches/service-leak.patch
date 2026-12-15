@@ -1,4 +1,4 @@
-From c5b7d02c247cc3e0fc659adbac71f3a135e2d6a0 Mon Sep 17 00:00:00 2001
+From 6b592e502825e2b0e75824615186a05f726efe55 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Tue, 15 Dec 2026 00:42:19 -0600
 Subject: [PATCH] fix(app blocker): restart the blocker process after a few
@@ -29,7 +29,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 app/src/main/java/neth/iecal/curbox/services/DeadServiceRecycler.kt
 
 diff --git a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-index 2cce7d70..866b7cc0 100644
+index dd09077d..a7e002cd 100644
 --- a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 +++ b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 @@ -320,6 +320,7 @@ class AppBlockerService : BaseBlockingService() {

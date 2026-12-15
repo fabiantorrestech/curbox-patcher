@@ -1,4 +1,4 @@
-From 251973333a54ed27b6cac0b439b92fe5a5c235a0 Mon Sep 17 00:00:00 2001
+From 649f574579dd9dd16e8edc413d05d91af2d5b289 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Tue, 15 Dec 2026 00:41:18 -0600
 Subject: [PATCH] Keep browsing and user input out of diagnostic logs
@@ -23,19 +23,21 @@ logs, so those changes are no longer needed.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../java/neth/iecal/curbox/CrashLogger.kt     | 25 +++++++++++++++----
- .../neth/iecal/curbox/blockers/AppBlocker.kt  |  2 +-
+ .../curbox/anti_stimulants/GrayScaleFilter.kt |  1 -
+ .../neth/iecal/curbox/blockers/AppBlocker.kt  | 10 ++++----
  .../iecal/curbox/blockers/FocusModeBlocker.kt |  2 +-
  .../iecal/curbox/blockers/KeywordBlocker.kt   |  2 +-
  .../iecal/curbox/blockers/ReelScriptRunner.kt |  4 +--
  .../iecal/curbox/blockers/uihider/UiHider.kt  |  6 ++---
- .../curbox/services/AppBlockerService.kt      |  4 +--
+ .../curbox/services/AppBlockerService.kt      | 10 ++++----
+ .../iecal/curbox/trackers/GhostAppDetector.kt |  2 +-
  .../curbox/trackers/WebsiteUsageTracker.kt    |  6 ++---
  .../appBlocker/AppBlockerSettingViewModel.kt  |  2 +-
  .../iecal/curbox/utils/AntiUninstallBridge.kt |  2 +-
  .../iecal/curbox/utils/LauncherSuspender.kt   |  2 +-
  .../curbox/utils/ServiceProtectionManager.kt  |  2 +-
  .../iecal/curbox/utils/TimerNotification.kt   |  2 +-
- 13 files changed, 38 insertions(+), 23 deletions(-)
+ 15 files changed, 46 insertions(+), 32 deletions(-)
 
 diff --git a/app/src/main/java/neth/iecal/curbox/CrashLogger.kt b/app/src/main/java/neth/iecal/curbox/CrashLogger.kt
 index 1fae175c..d1fa5833 100644
@@ -101,10 +103,40 @@ index 1fae175c..d1fa5833 100644
          }
      }
  }
+diff --git a/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayScaleFilter.kt b/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayScaleFilter.kt
+index a1c5d80a..fe4774bb 100644
+--- a/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayScaleFilter.kt
++++ b/app/src/main/java/neth/iecal/curbox/anti_stimulants/GrayScaleFilter.kt
+@@ -210,7 +210,6 @@ class GrayScaleFilter : BaseBlocker() {
+                 val hadActiveGroup = hasActiveGroup()
+                 grayscaleGroups = settings.grayscaleGroups
+                 focusGroupIds = settings.runningFocusGroup()?.grayscaleGroupIds.orEmpty()
+-                Log.w("FocusTest", "grayscale phase=${settings.activePomodoroState.phase} pomodoro=${settings.activePomodoroState.isActive} focusIds=$focusGroupIds hasActive=${hasActiveGroup()}")
+                 ghostApps = GhostAppDetector.ignorableGhostApps(service, settings.ghostAppsConfig)
+                 Log.d("GrayScaleFilter", "Grayscale Groups loaded: $grayscaleGroups")
+ 
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
-index 93de123e..9e293656 100644
+index 93de123e..0233abb7 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+@@ -352,7 +352,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+                             newBlockedAppsList.getOrPut(pkg) { mutableListOf() }.add(entry)
+                         }
+                     } catch (e: Exception) {
+-                        Log.e("AppBlocker", "Error loading group ${group.name}", e)
++                        Log.e("AppBlocker", "Error loading a group (${e.javaClass.simpleName})")
+                     }
+                 }
+ 
+@@ -384,7 +384,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+                             dummyEvent.recycle()
+                         }
+                     } catch (e: Exception) {
+-                        Log.e("AppBlocker", "Error in forced re-check", e)
++                        Log.e("AppBlocker", "Error in forced re-check (${e.javaClass.simpleName})")
+                     }
+                 }
+             }
 @@ -548,7 +548,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
              } catch (e: CancellationException) {
                  throw e
@@ -114,6 +146,24 @@ index 93de123e..9e293656 100644
                  CrashLogger(service).logNonFatalError(Exception(t))
              } finally {
                  onApplied?.invoke()
+@@ -611,7 +611,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+                     event.recycle()
+                 }
+             } catch (e: Exception) {
+-                Log.e("AppBlocker", "Recheck error: $e")
++                Log.e("AppBlocker", "Recheck error (${e.javaClass.simpleName})")
+                 // Retry in 1 minute if UI check failed
+                 setUpForcedRefreshChecker(
+                     checkId,
+@@ -687,7 +687,7 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+                         object : ShizukuRunner.CommandResultListener {})
+                 }
+             } catch (e: Exception) {
+-                Log.e("AppBlocker", "Shizuku force-stop failed", e)
++                Log.e("AppBlocker", "Shizuku force-stop failed (${e.javaClass.simpleName})")
+             }
+ 
+             if (warningConfig.isWarningDialogHidden) return
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/FocusModeBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/FocusModeBlocker.kt
 index 9062ba9a..db02675f 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/FocusModeBlocker.kt
@@ -189,7 +239,7 @@ index e44f4c22..fdeca074 100644
                      runtime.finish()
                  }
 diff --git a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-index 87fbe5bf..2cce7d70 100644
+index 87fbe5bf..dd09077d 100644
 --- a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 +++ b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 @@ -122,7 +122,7 @@ class AppBlockerService : BaseBlockingService() {
@@ -201,6 +251,24 @@ index 87fbe5bf..2cce7d70 100644
              crashLogger.logNonFatalError(Exception(t))
          }
  
+@@ -136,7 +136,7 @@ class AppBlockerService : BaseBlockingService() {
+             if (t is CancellationException) throw t
+ 
+             crashLogger.logNonFatalError(Exception(t))
+-            Log.e("Usage Tracking", "Usage tracking or mindful message error", t)
++            Log.e("Usage Tracking", "Usage tracking or mindful message error (${t.javaClass.simpleName})")
+         }
+ 
+         val eventCopy = AccessibilityEvent.obtain(event)
+@@ -207,7 +207,7 @@ class AppBlockerService : BaseBlockingService() {
+                     if (t is CancellationException) throw t
+ 
+                     crashLogger.logNonFatalError(Exception(t))
+-                    Log.e("Blocker", "Background worker error", t)
++                    Log.e("Blocker", "Background worker error (${t.javaClass.simpleName})")
+                 } finally {
+                     event.recycle()
+                 }
 @@ -221,7 +221,7 @@ class AppBlockerService : BaseBlockingService() {
                      if (t is CancellationException) throw t
  
@@ -210,6 +278,28 @@ index 87fbe5bf..2cce7d70 100644
                  }
              }
          }
+@@ -326,7 +326,7 @@ class AppBlockerService : BaseBlockingService() {
+         try {
+             cleanup()
+         } catch (error: Throwable) {
+-            Log.e("AppBlockerService", "Failed to clean up $name", error)
++            Log.e("AppBlockerService", "Failed to clean up $name (${error.javaClass.simpleName})")
+             crashLogger.logNonFatalError(Exception("Failed to clean up $name", error))
+         }
+     }
+diff --git a/app/src/main/java/neth/iecal/curbox/trackers/GhostAppDetector.kt b/app/src/main/java/neth/iecal/curbox/trackers/GhostAppDetector.kt
+index ab9e2ead..87951306 100644
+--- a/app/src/main/java/neth/iecal/curbox/trackers/GhostAppDetector.kt
++++ b/app/src/main/java/neth/iecal/curbox/trackers/GhostAppDetector.kt
+@@ -104,7 +104,7 @@ class GhostAppDetector {
+ 
+         blips.remove(packageName)
+         knownPackages = knownPackages + packageName
+-        Log.i(TAG, "Found ghost app $packageName")
++        Log.i(TAG, "Found a ghost app")
+         scope?.launch {
+             try {
+                 service.dataStoreManager.addDetectedGhostApp(packageName)
 diff --git a/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt b/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt
 index 8a612b63..02466800 100644
 --- a/app/src/main/java/neth/iecal/curbox/trackers/WebsiteUsageTracker.kt

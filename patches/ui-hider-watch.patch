@@ -1,4 +1,4 @@
-From 74b3a455db173628f0b3fc2e9bc2d07a04194ddf Mon Sep 17 00:00:00 2001
+From 90f351d90632144b14a650fb01b55e9f8a1c86b3 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Mon, 14 Dec 2026 15:06:55 -0600
 Subject: [PATCH] fix(ui hider): keep covers up over apps that send few events
@@ -21,20 +21,20 @@ come back. It stops when the screen is off or another app is in front.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../curbox/blockers/uihider/HiderWatch.kt     |  64 +++++++++++
- .../iecal/curbox/blockers/uihider/UiHider.kt  | 105 +++++++++++++-----
+ .../curbox/blockers/uihider/HiderWatch.kt     |  70 +++++++++
+ .../iecal/curbox/blockers/uihider/UiHider.kt  | 135 +++++++++++++-----
  .../curbox/services/AppBlockerService.kt      |   1 +
- .../curbox/blockers/uihider/HiderWatchTest.kt |  72 ++++++++++++
- 4 files changed, 212 insertions(+), 30 deletions(-)
+ .../curbox/blockers/uihider/HiderWatchTest.kt |  81 +++++++++++
+ 4 files changed, 254 insertions(+), 33 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/blockers/uihider/HiderWatch.kt
  create mode 100644 app/src/test/java/neth/iecal/curbox/blockers/uihider/HiderWatchTest.kt
 
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/uihider/HiderWatch.kt b/app/src/main/java/neth/iecal/curbox/blockers/uihider/HiderWatch.kt
 new file mode 100644
-index 00000000..16d9950b
+index 00000000..8755fccc
 --- /dev/null
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/uihider/HiderWatch.kt
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,70 @@
 +package neth.iecal.curbox.blockers.uihider
 +
 +/** What the active window belongs to, as seen by one UI hider check. */
@@ -61,11 +61,17 @@ index 00000000..16d9950b
 + *
 + * No Android code, so it can be unit tested. Used from one coroutine at a time.
 + */
-+internal class HiderWatch {
++internal class HiderWatch(lastScriptedAt: Long? = null) {
 +
 +    private var checks = 0
 +    private var unknownInARow = 0
-+    private var lastScriptedAt: Long? = null
++
++    /**
++     * When an app with scripts was last seen in front. Carried over from the watch before, so a
++     * window change while the shade or lock screen is up doesn't end the wait for that app.
++     */
++    var lastScriptedAt: Long? = lastScriptedAt
++        private set
 +
 +    /**
 +     * Records a check and returns how long to wait before the next one, or null to stop until the
@@ -100,7 +106,7 @@ index 00000000..16d9950b
 +    }
 +}
 diff --git a/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt b/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
-index fdeca074..7c1de983 100644
+index fdeca074..f4a968c0 100644
 --- a/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
 +++ b/app/src/main/java/neth/iecal/curbox/blockers/uihider/UiHider.kt
 @@ -7,6 +7,7 @@ import android.content.Context.RECEIVER_EXPORTED
@@ -130,7 +136,7 @@ index fdeca074..7c1de983 100644
  
      private var screenWidth = 0
      private var screenHeight = 0
-@@ -61,8 +63,9 @@ class UiHider : BaseBlocker() {
+@@ -61,12 +63,20 @@ class UiHider : BaseBlocker() {
  
      @Volatile private var scriptsByPackage: Map<String, List<CompiledScript>> = emptyMap()
  
@@ -142,7 +148,35 @@ index fdeca074..7c1de983 100644
  
      // Last overlay set handed to the manager; lets us skip re-posting an identical frame.
      @Volatile private var lastCommands: List<DrawCommand> = emptyList()
-@@ -126,7 +129,7 @@ class UiHider : BaseBlocker() {
+ 
++    /** When an app with scripts was last in front, kept across watches. See [HiderWatch]. */
++    @Volatile private var lastScriptedAt: Long? = null
++    /** The screen went off over an app with scripts: wait for it again after waking. */
++    @Volatile private var wasScriptedBeforeSleep = false
++    /** The scripts last compiled, so a settings write that changes none of them restarts nothing. */
++    private var compiledKey: Any? = null
++
+     private class CompiledScript(val id: String, val program: List<Stmt>)
+ 
+     private data class EventContext(
+@@ -79,6 +89,8 @@ class UiHider : BaseBlocker() {
+     fun setupBlocker(service: BaseBlockingService) {
+         this.service = service
+         overlay = UiHiderOverlayManager(service)
++        // A new blocker compiles its scripts and starts watching again, even if they didn't change.
++        compiledKey = null
+         if (store == null) store = ScriptStore(java.io.File(service.filesDir, "uihider_store.json"))
+         val metrics = service.resources.displayMetrics
+         screenWidth = metrics.widthPixels
+@@ -92,7 +104,6 @@ class UiHider : BaseBlocker() {
+                 val focusScriptIds = settings.runningFocusGroup()?.uiHiderScriptIds.orEmpty()
+                 config = withFocusScripts(settings.uiHiderConfig, focusScriptIds)
+                 recompile()
+-                Log.w("FocusTest", "uihider phase=${settings.activePomodoroState.phase} active=${config.isActive} scripts=${scriptsByPackage.mapValues { it.value.map { s -> s.id } }}")
+             }
+         }
+     }
+@@ -126,7 +137,7 @@ class UiHider : BaseBlocker() {
      fun removeReceivers() {
          try { service.unregisterReceiver(refreshReceiver) } catch (_: Exception) {}
          settingsJob?.cancel()
@@ -151,7 +185,19 @@ index fdeca074..7c1de983 100644
          blockerScope?.cancel()
          blockerScope = null
          clearOverlays()
-@@ -150,10 +153,10 @@ class UiHider : BaseBlocker() {
+@@ -135,6 +146,11 @@ class UiHider : BaseBlocker() {
+     }
+ 
+     private fun recompile() {
++        // Settings are written often (the service heartbeat, usage), mostly with the same scripts.
++        val key = config.isActive to config.allScripts()
++            .filter { it.isEnabled }.map { Triple(it.id, it.packageName, it.source) }
++        if (key == compiledKey) return
++        compiledKey = key
+         val newMap = HashMap<String, MutableList<CompiledScript>>()
+         if (config.isActive) {
+             for (script in config.allScripts()) {
+@@ -150,10 +166,10 @@ class UiHider : BaseBlocker() {
          }
          scriptsByPackage = newMap
          if (!config.isActive) {
@@ -164,7 +210,7 @@ index fdeca074..7c1de983 100644
          }
      }
  
-@@ -164,10 +167,11 @@ class UiHider : BaseBlocker() {
+@@ -164,10 +180,11 @@ class UiHider : BaseBlocker() {
  
          val scripts = scriptsByPackage[pkg]
          if (scripts.isNullOrEmpty()) {
@@ -178,7 +224,7 @@ index fdeca074..7c1de983 100644
              }
              return
          }
-@@ -185,9 +189,18 @@ class UiHider : BaseBlocker() {
+@@ -185,9 +202,18 @@ class UiHider : BaseBlocker() {
              text = event.text.joinToString(" ").takeIf { it.isNotEmpty() },
              className = event.className?.toString()
          )
@@ -199,7 +245,14 @@ index fdeca074..7c1de983 100644
          }
      }
  
-@@ -227,9 +240,43 @@ class UiHider : BaseBlocker() {
+@@ -221,46 +247,89 @@ class UiHider : BaseBlocker() {
+                 lastCommands = commands
+             }
+         } catch (t: Throwable) {
+-            Log.e("UiHider", "Error running scripts for $pkg", t)
++            Log.e("UiHider", "Error running scripts (${t.javaClass.simpleName})")
+         } finally {
+             @Suppress("DEPRECATION") root.recycle()
          }
      }
  
@@ -218,16 +271,27 @@ index fdeca074..7c1de983 100644
 +
 +    private suspend fun watchActiveWindow() {
 +        if (scriptsByPackage.isEmpty()) return clearOverlays()
-+        val watch = HiderWatch()
 +        val power = service.getSystemService(Context.POWER_SERVICE) as PowerManager
++        if (power.isInteractive && wasScriptedBeforeSleep) {
++            // Back from sleep: the lock screen may stay up a while before the app shows again.
++            wasScriptedBeforeSleep = false
++            lastScriptedAt = SystemClock.uptimeMillis()
++        }
++        val watch = HiderWatch(lastScriptedAt)
 +        while (true) {
 +            if (!power.isInteractive) {
 +                // Don't leave covers over the lock screen. The first event after waking starts again.
++                val seen = watch.lastScriptedAt
++                if (seen != null && SystemClock.uptimeMillis() - seen < HiderWatch.PASSING_LIMIT_MS) {
++                    wasScriptedBeforeSleep = true
++                }
 +                lastPackage = ""
 +                return clearOverlays()
 +            }
 +            val front = checkActiveWindow(watch.isSettling)
 +            val wait = watch.nextDelay(front, SystemClock.uptimeMillis())
++            // Another app in front, or the wait running out, ends the wait for the scripted one.
++            lastScriptedAt = if (front == Front.OTHER || wait == null) null else watch.lastScriptedAt
 +            if (watch.isWindowLost) clearOverlays()
 +            delay(wait ?: return)
 +        }
@@ -245,12 +309,13 @@ index fdeca074..7c1de983 100644
              try {
                  root.packageName?.toString()
              } finally {
-@@ -237,30 +284,28 @@ class UiHider : BaseBlocker() {
+                 @Suppress("DEPRECATION") root.recycle()
              }
          } catch (t: Throwable) {
-             Log.e("UiHider", "Error reading the active window", t)
+-            Log.e("UiHider", "Error reading the active window", t)
 -            return
 -        } ?: return
++            Log.e("UiHider", "Error reading the active window (${t.javaClass.simpleName})")
 +            return Front.UNKNOWN
 +        } ?: return Front.UNKNOWN
  
@@ -292,7 +357,7 @@ index fdeca074..7c1de983 100644
          lastCommands = emptyList()
      }
 diff --git a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
-index 866b7cc0..de65acb2 100644
+index a7e002cd..54ba7b77 100644
 --- a/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 +++ b/app/src/main/java/neth/iecal/curbox/services/AppBlockerService.kt
 @@ -121,6 +121,7 @@ class AppBlockerService : BaseBlockingService() {
@@ -305,10 +370,10 @@ index 866b7cc0..de65acb2 100644
              crashLogger.logNonFatalError(Exception(t))
 diff --git a/app/src/test/java/neth/iecal/curbox/blockers/uihider/HiderWatchTest.kt b/app/src/test/java/neth/iecal/curbox/blockers/uihider/HiderWatchTest.kt
 new file mode 100644
-index 00000000..da98592e
+index 00000000..26a93677
 --- /dev/null
 +++ b/app/src/test/java/neth/iecal/curbox/blockers/uihider/HiderWatchTest.kt
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,81 @@
 +package neth.iecal.curbox.blockers.uihider
 +
 +import org.junit.Assert.assertEquals
@@ -379,6 +444,15 @@ index 00000000..da98592e
 +        watch.nextDelay(Front.UNKNOWN, 0L)
 +        watch.nextDelay(Front.UNKNOWN, 0L)
 +        assertTrue(watch.isWindowLost)
++    }
++
++    @Test
++    fun `a new watch keeps waiting for the app seen before it`() {
++        val watch = HiderWatch(lastScriptedAt = 0L)
++        watch.settle(Front.PASSING, now = 1_000L)
++        assertEquals(HiderWatch.STEADY_DELAY_MS, watch.nextDelay(Front.PASSING, 60_000L))
++        assertNull(watch.nextDelay(Front.PASSING, 121_000L))
++        assertEquals(0L, watch.lastScriptedAt)
 +    }
 +}
 -- 
