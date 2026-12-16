@@ -1,4 +1,4 @@
-From 9052103b9416998309a100024cb0700d2d44fd36 Mon Sep 17 00:00:00 2001
+From 6a9b4b420a6949019c091049f166f25ccc874bbc Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Tue, 15 Dec 2026 17:04:44 -0600
 Subject: [PATCH] feat(warning screen): tidier card, wait details and a More
@@ -20,7 +20,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../curbox/data/models/WarningCardConfig.kt   |  12 +
  .../curbox/ui/activity/BlockInfoWarning.kt    |  43 ++-
  .../curbox/ui/activity/UnlockWaitWarning.kt   |  29 ++-
- .../curbox/ui/activity/WarningActivity.kt     |  84 +++++-
+ .../curbox/ui/activity/WarningActivity.kt     | 140 +++++++++-
  .../curbox/ui/activity/WarningCardLayout.kt   |  87 +++++++
  .../reducers/advanced/UnlockGapFragment.kt    |  26 ++
  .../java/neth/iecal/curbox/utils/DataStore.kt |   4 +
@@ -30,7 +30,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../res/layout/dialog_warning_overlay.xml     | 246 +++++++++++++-----
  .../main/res/layout/fragment_unlock_gap.xml   |  65 +++++
  app/src/main/res/values/strings.xml           |  17 ++
- 15 files changed, 561 insertions(+), 91 deletions(-)
+ 15 files changed, 617 insertions(+), 91 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/data/models/WarningCardConfig.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/ui/activity/WarningCardLayout.kt
  create mode 100644 app/src/main/res/drawable/bg_warning_more_panel.xml
@@ -256,7 +256,7 @@ index e37cf122..4175f0a5 100644
          val opensGroup = mode == Constants.WARNING_SCREEN_MODE_APP_BLOCKER ||
              mode == Constants.WARNING_SCREEN_MODE_KEYWORD_BLOCKER
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
-index 60a3ea4a..4e6b8807 100755
+index 60a3ea4a..c7371b34 100755
 --- a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
 @@ -186,6 +186,7 @@ class WarningActivity : AppCompatActivity() {
@@ -323,7 +323,18 @@ index 60a3ea4a..4e6b8807 100755
  
          enableEdgeToEdge(
              statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
-@@ -430,7 +452,7 @@ class WarningActivity : AppCompatActivity() {
+@@ -420,8 +442,10 @@ class WarningActivity : AppCompatActivity() {
+             val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+             // Only the keyboard should move the card smoothly; the first bar insets apply instantly.
+             if (lastImeBottom >= 0 && lastImeBottom != imeBottom) animateLayoutChange()
++            val keyboardOpened = imeBottom > 0 && imeBottom != lastImeBottom
+             lastImeBottom = imeBottom
+             view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
++            if (keyboardOpened) keepProceedAboveKeyboard()
+             WindowInsetsCompat.CONSUMED
+         }
+         binding.warningFrame.setOnClickListener { if (isCancelable) cancelWarning() }
+@@ -430,7 +454,7 @@ class WarningActivity : AppCompatActivity() {
          val warningMessage = warningScreenConfig.message.randomOrNull()
          binding.warningMsg.text = warningMessage
          binding.warningMsg.isVisible = warningMessage != null
@@ -332,7 +343,7 @@ index 60a3ea4a..4e6b8807 100755
          playEntranceAnimation()
  
          if (!isConfirmOnly) setupUrgeSurf(mode)
-@@ -719,6 +741,8 @@ class WarningActivity : AppCompatActivity() {
+@@ -719,6 +743,8 @@ class WarningActivity : AppCompatActivity() {
                  animateLayoutChange()
                  binding.urgeSurfOffer.visibility = if (isRepeated) View.VISIBLE else View.GONE
                  binding.btnStruggling.visibility = View.VISIBLE
@@ -341,7 +352,78 @@ index 60a3ea4a..4e6b8807 100755
              } catch (e: CancellationException) {
                  throw e
              } catch (e: Exception) {
-@@ -1069,17 +1093,57 @@ class WarningActivity : AppCompatActivity() {
+@@ -1008,7 +1034,10 @@ class WarningActivity : AppCompatActivity() {
+         setPrimaryUnlockActionReady(false)
+         val minLength = UnlockIntentRules.minLength(config)
+         fun updateIntentInputState(length: Int) {
++            val wasReady = isPrimaryUnlockActionReady
+             setPrimaryUnlockActionReady(length >= minLength)
++            // Proceed just came on: make sure the keyboard does not hide it
++            if (!wasReady && length >= minLength) keepProceedAboveKeyboard()
+             binding.intentInputLayout.helperText = if (length < minLength) {
+                 resources.getQuantityString(
+                     R.plurals.warning_intent_chars_needed,
+@@ -1023,9 +1052,59 @@ class WarningActivity : AppCompatActivity() {
+         binding.intentInputEdit.doAfterTextChanged { s ->
+             updateIntentInputState(s?.toString()?.trim()?.length ?: 0)
+         }
++        // The box still wraps lines, but the keyboard shows Done, which puts it away
++        binding.intentInputEdit.imeOptions = EditorInfo.IME_ACTION_DONE
++        binding.intentInputEdit.setRawInputType(
++            android.text.InputType.TYPE_CLASS_TEXT or
++                android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
++                android.text.InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
++        )
++        binding.intentInputEdit.setOnEditorActionListener { view, actionId, _ ->
++            if (actionId != EditorInfo.IME_ACTION_DONE) return@setOnEditorActionListener false
++            androidx.core.view.WindowCompat.getInsetsController(window, view)
++                .hide(WindowInsetsCompat.Type.ime())
++            true
++        }
+         updateIntentInputState(binding.intentInputEdit.text.toString().trim().length)
+     }
+ 
++    /**
++     * With the keyboard up, the card is taller than the space left, so it scrolls the reason box
++     * and Proceed (or Cancel, before Proceed shows) into view above the keyboard.
++     */
++    private fun keepProceedAboveKeyboard() {
++        val scroll = binding.warningScroll
++        // After the new padding is laid out, and again once the keyboard finished sliding in
++        val reveal = Runnable reveal@{
++            if (!binding.intentInputLayout.isVisible || lastImeBottom <= 0) return@reveal
++            val target = if (binding.btnProceed.isVisible) binding.btnProceed else binding.btnCancel
++            val margin = (12 * resources.displayMetrics.density).toInt()
++            val bottom = topInScroll(target) + target.height + margin
++            val reasonTop = topInScroll(binding.intentInputLayout) - margin
++            val bottomNeeds = bottom + scroll.paddingTop + scroll.paddingBottom - scroll.height
++            // If both can't fit, the reason box wins: it is what the user is typing in
++            val wanted = minOf(bottomNeeds, reasonTop).coerceAtLeast(0)
++            if (wanted > scroll.scrollY) scroll.smoothScrollTo(0, wanted)
++        }
++        scroll.post { scroll.post(reveal) }
++        scroll.removeCallbacks(revealAfterKeyboard)
++        revealAfterKeyboard = reveal
++        scroll.postDelayed(reveal, KEYBOARD_SETTLE_MS)
++    }
++
++    private var revealAfterKeyboard: Runnable? = null
++
++    /** [view]'s top in the scrolling content's coordinates. */
++    private fun topInScroll(view: View): Int {
++        var top = 0
++        var current: View? = view
++        while (current != null && current !== binding.warningScroll) {
++            top += current.top
++            current = current.parent as? View
++        }
++        return top
++    }
++
+     /** QR, NFC and a friend's phrase are done once accepted; typing and math before Proceed is on. */
+     private fun isChallengeDone(config: AppBlockerWarningScreenConfig): Boolean =
+         (!config.isQrUnlockRequirementEnabled || isQrScanned) &&
+@@ -1069,17 +1148,57 @@ class WarningActivity : AppCompatActivity() {
          binding.btnProceed.setText(R.string.proceed)
      }
  
@@ -403,11 +485,12 @@ index 60a3ea4a..4e6b8807 100755
      }
  
      // The card rises in first, then the message settles in a beat later so it is what the eye lands on.
-@@ -1507,6 +1571,10 @@ class WarningActivity : AppCompatActivity() {
+@@ -1507,6 +1626,11 @@ class WarningActivity : AppCompatActivity() {
          private const val MESSAGE_ENTER_DELAY_MS = 140L
          private const val MESSAGE_ENTER_MS = 600L
          private const val LAYOUT_TRANSITION_MS = 320L
 +        private const val WAIT_FADE_OUT_MS = 160L
++        private const val KEYBOARD_SETTLE_MS = 400L
 +        private const val REVEAL_FADE_OUT_MS = 60L
 +        private const val REVEAL_RESIZE_MS = 220L
 +        private const val REVEAL_FADE_IN_MS = 180L

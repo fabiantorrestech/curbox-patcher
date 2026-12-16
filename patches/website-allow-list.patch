@@ -1,4 +1,4 @@
-From 34ab52e9070eaedcb44a75cfd413965552bac04b Mon Sep 17 00:00:00 2001
+From 65822623e89af695f0cf578b65e72a384cbc52f0 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Tue, 15 Dec 2026 15:50:47 -0600
 Subject: [PATCH] feat(quick browser): websites that stay open while the
