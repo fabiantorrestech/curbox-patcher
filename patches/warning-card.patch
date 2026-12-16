@@ -1,4 +1,4 @@
-From 6a9b4b420a6949019c091049f166f25ccc874bbc Mon Sep 17 00:00:00 2001
+From 8b4ad6147873d4cb5c3ea2bb7dd9437946c79009 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Tue, 15 Dec 2026 17:04:44 -0600
 Subject: [PATCH] feat(warning screen): tidier card, wait details and a More
@@ -19,8 +19,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../neth/iecal/curbox/data/models/Settings.kt |   1 +
  .../curbox/data/models/WarningCardConfig.kt   |  12 +
  .../curbox/ui/activity/BlockInfoWarning.kt    |  43 ++-
- .../curbox/ui/activity/UnlockWaitWarning.kt   |  29 ++-
- .../curbox/ui/activity/WarningActivity.kt     | 140 +++++++++-
+ .../curbox/ui/activity/UnlockWaitWarning.kt   |  31 ++-
+ .../curbox/ui/activity/WarningActivity.kt     | 147 ++++++++++-
  .../curbox/ui/activity/WarningCardLayout.kt   |  87 +++++++
  .../reducers/advanced/UnlockGapFragment.kt    |  26 ++
  .../java/neth/iecal/curbox/utils/DataStore.kt |   4 +
@@ -29,8 +29,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../main/res/drawable/ic_warning_chip_key.xml |  10 +
  .../res/layout/dialog_warning_overlay.xml     | 246 +++++++++++++-----
  .../main/res/layout/fragment_unlock_gap.xml   |  65 +++++
- app/src/main/res/values/strings.xml           |  17 ++
- 15 files changed, 617 insertions(+), 91 deletions(-)
+ app/src/main/res/values/strings.xml           |  18 ++
+ 15 files changed, 626 insertions(+), 92 deletions(-)
  create mode 100644 app/src/main/java/neth/iecal/curbox/data/models/WarningCardConfig.kt
  create mode 100644 app/src/main/java/neth/iecal/curbox/ui/activity/WarningCardLayout.kt
  create mode 100644 app/src/main/res/drawable/bg_warning_more_panel.xml
@@ -189,7 +189,7 @@ index 38fd1be3..4d7c86af 100644
                  throw e
              } catch (e: Exception) {
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/UnlockWaitWarning.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/UnlockWaitWarning.kt
-index e37cf122..4175f0a5 100644
+index e37cf122..c1a968df 100644
 --- a/app/src/main/java/neth/iecal/curbox/ui/activity/UnlockWaitWarning.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/activity/UnlockWaitWarning.kt
 @@ -78,6 +78,7 @@ internal class UnlockWaitWarning(
@@ -226,7 +226,7 @@ index e37cf122..4175f0a5 100644
                      R.string.warning_unlock_entry_wait,
                      UnlockWaitPlan.formatWait((millisUntilFinished + 999L) / 1000L),
                      formatClock(readyAt)
-@@ -265,15 +270,21 @@ internal class UnlockWaitWarning(
+@@ -265,13 +270,21 @@ internal class UnlockWaitWarning(
              groups.map { UnlockHold(it.groupId, it.nextCooldownMn * 60_000L, 0L, it.nextEntryWaitSecs) },
              plainWaitSecs
          )
@@ -245,18 +245,18 @@ index e37cf122..4175f0a5 100644
 +                activity.getString(R.string.warning_next_unlock_value_no_cooldown, wait)
 +            }
 +        )
++    }
++
++    /** "10 min", "11m 42s" or "45s". */
++    private fun shortSpan(seconds: Long): String = when {
++        seconds >= 60 && seconds % 60 == 0L -> activity.getString(R.string.warning_minutes_short, seconds / 60)
++        seconds >= 60 -> activity.getString(R.string.warning_minutes_seconds_short, (seconds / 60).toInt(), (seconds % 60).toInt())
++        else -> activity.getString(R.string.warning_seconds_short, seconds.toInt())
      }
  
-+    /** Whole minutes read as "10 min", anything else as a clock like "2:30". */
-+    private fun shortSpan(seconds: Long): String =
-+        if (seconds > 0 && seconds % 60 == 0L) activity.getString(R.string.warning_minutes_short, seconds / 60)
-+        else UnlockWaitPlan.formatWait(seconds)
-+
      private fun setupEmergencyUnlock(onUnlocked: () -> Unit) {
-         val opensGroup = mode == Constants.WARNING_SCREEN_MODE_APP_BLOCKER ||
-             mode == Constants.WARNING_SCREEN_MODE_KEYWORD_BLOCKER
 diff --git a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
-index 60a3ea4a..c7371b34 100755
+index 60a3ea4a..2a041948 100755
 --- a/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
 +++ b/app/src/main/java/neth/iecal/curbox/ui/activity/WarningActivity.kt
 @@ -186,6 +186,7 @@ class WarningActivity : AppCompatActivity() {
@@ -485,7 +485,21 @@ index 60a3ea4a..c7371b34 100755
      }
  
      // The card rises in first, then the message settles in a beat later so it is what the eye lands on.
-@@ -1507,6 +1626,11 @@ class WarningActivity : AppCompatActivity() {
+@@ -1127,7 +1246,12 @@ class WarningActivity : AppCompatActivity() {
+     }
+ 
+     private fun showCountdownSeconds(seconds: Int) {
+-        binding.countdownValue.text = getString(R.string.warning_seconds_short, seconds)
++        // Over a minute reads as "11m 42s", not "702s"
++        binding.countdownValue.text = if (seconds >= 60) {
++            getString(R.string.warning_minutes_seconds_short, seconds / 60, seconds % 60)
++        } else {
++            getString(R.string.warning_seconds_short, seconds)
++        }
+         binding.countdownValue.contentDescription = getString(R.string.proceed_in, seconds)
+     }
+ 
+@@ -1507,6 +1631,11 @@ class WarningActivity : AppCompatActivity() {
          private const val MESSAGE_ENTER_DELAY_MS = 140L
          private const val MESSAGE_ENTER_MS = 600L
          private const val LAYOUT_TRANSITION_MS = 320L
@@ -1105,10 +1119,10 @@ index 585d7e3d..c38dca85 100644
      </LinearLayout>
  </androidx.core.widget.NestedScrollView>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index 0a38a146..8ee318a3 100755
+index 0a38a146..a80e6979 100755
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -2256,6 +2256,23 @@
+@@ -2256,6 +2256,24 @@
      <string name="warning_unlock_entry_wait">Wait %1$s before Proceed. You can get in at %2$s.</string>
      <string name="warning_unlock_next">Next time: %1$s cooldown after this unlock ends, then %2$s before Proceed.</string>
      <string name="warning_unlock_next_no_cooldown">Next time: %1$s before Proceed.</string>
@@ -1121,6 +1135,7 @@ index 0a38a146..8ee318a3 100755
 +    <string name="warning_next_unlock_value">%1$s cooldown, then %2$s wait</string>
 +    <string name="warning_next_unlock_value_no_cooldown">%1$s wait</string>
 +    <string name="warning_minutes_short">%1$d min</string>
++    <string name="warning_minutes_seconds_short">%1$dm %2$ds</string>
 +    <string name="warning_more_options">More options</string>
 +    <string name="warning_fewer_options">Fewer options</string>
 +    <string name="warning_card_title">On the warning screen</string>
