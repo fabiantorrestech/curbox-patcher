@@ -1,0 +1,466 @@
+From 1c0ee3f5a799b79d991c127ab225410a9cc2bf5b Mon Sep 17 00:00:00 2001
+From: Curbox Patcher <curbox-patcher@example.invalid>
+Date: Sun, 27 Dec 2026 21:36:56 -0600
+Subject: [PATCH] feat(app blocker): Block Mode and Whitelist Mode, with
+ allowed websites
+
+The group editor's "What this group blocks" choice is now called Block Mode
+(only the apps and websites you pick) and Whitelist Mode (all apps except the
+ones you allow, formerly "all apps except").
+
+Whitelist Mode gets its own allowed websites. A browser that is not an allowed
+app opens only on those websites; any other website, the start page or no
+address brings the warning back. It uses the same check as "websites that stay
+open" in Block Mode (AllowedSites), which until now skipped these groups.
+
+- AllAppsExceptConfig.allowedSites holds the list, with a default, so older
+  settings load with none. Each mode keeps its own list: AllowedSites.sitesOf
+  picks the one in use, so switching modes never brings back the other list.
+- Settings change delay: allowing one more website waits, like allowing one
+  more app. Switching a Block Mode group to Whitelist Mode with websites
+  waits only if the group blocked a browser that could not show them before.
+- Editor: an "Allowed websites (n)" row under the allowed apps, one website
+  per line. The waiting change text names the modes and says when the
+  allowed websites changed.
+---
+ .../iecal/curbox/blockers/AllowedSites.kt     |   9 ++
+ .../neth/iecal/curbox/blockers/AppBlocker.kt  |  13 +-
+ .../iecal/curbox/data/models/LinkedBlocks.kt  |  14 +-
+ .../appBlocker/AppGroupLinkedBlocks.kt        |  30 ++++-
+ .../appBlocker/LinkedBlocksUiText.kt          |   9 +-
+ .../curbox/utils/LinkedBlocksResolver.kt      |   8 ++
+ .../res/layout/dialog_allowed_websites.xml    |  37 ++++++
+ .../res/layout/fragment_create_app_group.xml  |  14 ++
+ app/src/main/res/values/strings.xml           |  22 +++-
+ .../curbox/utils/WhitelistWebsitesTest.kt     | 120 ++++++++++++++++++
+ 10 files changed, 259 insertions(+), 17 deletions(-)
+ create mode 100644 app/src/main/res/layout/dialog_allowed_websites.xml
+ create mode 100644 app/src/test/java/neth/iecal/curbox/utils/WhitelistWebsitesTest.kt
+
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AllowedSites.kt b/app/src/main/java/neth/iecal/curbox/blockers/AllowedSites.kt
+index cdc22e6..d4f49b3 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/AllowedSites.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/AllowedSites.kt
+@@ -1,5 +1,6 @@
+ package neth.iecal.curbox.blockers
+ 
++import neth.iecal.curbox.data.models.AppGroup
+ import neth.iecal.curbox.trackers.WebsiteObservation
+ import neth.iecal.curbox.utils.CompiledKeywords
+ import neth.iecal.curbox.utils.KeywordMatcher
+@@ -14,6 +15,14 @@ object AllowedSites {
+     /** How long a browser that just came to the front may stay while its address is read. */
+     const val FIRST_READ_WAIT_MS = 3_000L
+ 
++    /**
++     * The websites [group] lets a browser it blocks show: its allowed websites in Whitelist
++     * Mode ("all apps except"), its "websites that stay open" in Block Mode. Each mode keeps
++     * its own list, so switching modes never brings back websites from the other one.
++     */
++    fun sitesOf(group: AppGroup): List<String> =
++        if (group.allAppsExcept.enabled) group.allAppsExcept.allowedSites else group.quickBrowser.allowedSites
++
+     fun compile(sites: List<String>): CompiledKeywords? =
+         sites.map { it.trim() }.filter { it.isNotEmpty() }
+             .takeIf { it.isNotEmpty() }
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+index 4441461..0e760b0 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+@@ -456,12 +456,17 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+                     }
+                 }
+ 
+-                // An "all apps except" group has no quick window row in its editor, so it never lets them through.
++                // An "all apps except" (Whitelist Mode) group has no quick window row in its editor, so it
++                // never lets them through. It has its own allowed websites instead.
+                 quickBrowser.groupConfigs = groups.associate {
+-                    it.id to if (it.allAppsExcept.enabled) it.quickBrowser.copy(isEnabled = false) else it.quickBrowser
++                    it.id to if (it.allAppsExcept.enabled) {
++                        it.quickBrowser.copy(isEnabled = false, allowedSites = AllowedSites.sitesOf(it))
++                    } else {
++                        it.quickBrowser
++                    }
+                 }
+-                val sitePatterns = groups.filter { !it.allAppsExcept.enabled }
+-                    .mapNotNull { group -> AllowedSites.compile(group.quickBrowser.allowedSites)?.let { group.id to it } }
++                val sitePatterns = groups
++                    .mapNotNull { group -> AllowedSites.compile(AllowedSites.sitesOf(group))?.let { group.id to it } }
+                     .toMap()
+                 handler.post { allowedSitePatterns = sitePatterns }
+                 // The share sheet and permission dialog are not leaving the app either.
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/LinkedBlocks.kt b/app/src/main/java/neth/iecal/curbox/data/models/LinkedBlocks.kt
+index f6a7a48..b760514 100644
+--- a/app/src/main/java/neth/iecal/curbox/data/models/LinkedBlocks.kt
++++ b/app/src/main/java/neth/iecal/curbox/data/models/LinkedBlocks.kt
+@@ -41,9 +41,19 @@ data class SourceHours(
+  * (app groups, used whether they are on or off, but not groups that add new apps by
+  * themselves). While enabled, the group's
+  * `selectedPackages` is ignored and kept for when the mode is turned off.
++ * The app calls the mode "Whitelist Mode" and the usual one "Block Mode".
+  */
+ data class AllAppsExceptConfig(
+     val enabled: Boolean = false,
+     val allowedPackages: List<String> = emptyList(),
+-    val allowedGroupIds: List<String> = emptyList()
+-)
++    val allowedGroupIds: List<String> = emptyList(),
++    /**
++     * Websites a browser this group blocks may still show, one pattern each (the same forms as
++     * a website group). Only used while the mode is on: in Block Mode a group uses its
++     * "websites that stay open" list ([QuickBrowserConfig.allowedSites]) instead.
++     */
++    val allowedSites: List<String> = emptyList()
++) {
++    /** The website patterns that count, trimmed and in lower case. */
++    fun siteKeys(): Set<String> = allowedSites.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppGroupLinkedBlocks.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppGroupLinkedBlocks.kt
+index 9deb877..1ed020b 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppGroupLinkedBlocks.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppGroupLinkedBlocks.kt
+@@ -11,13 +11,14 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+ import neth.iecal.curbox.R
+ import neth.iecal.curbox.data.models.AllAppsExceptConfig
+ import neth.iecal.curbox.data.models.AppGroup
++import neth.iecal.curbox.databinding.DialogAllowedWebsitesBinding
+ import neth.iecal.curbox.databinding.FragmentCreateAppGroupBinding
+ import neth.iecal.curbox.ui.activity.SelectAppsActivity
+ import neth.iecal.curbox.utils.LinkedBlocksResolver
+ 
+ /**
+- * The group editor's linked blocks rows: "all apps except" mode with its allowed apps and
+- * groups, and the hours row. Create it as a property of the fragment, so its app picker is
++ * The group editor's linked blocks rows: Whitelist Mode ("all apps except") with its allowed
++ * apps, groups and websites, and the hours row. Create it as a property of the fragment, so its app picker is
+  * registered before the fragment starts.
+  */
+ class AppGroupLinkedBlocks(private val fragment: Fragment) {
+@@ -54,6 +55,7 @@ class AppGroupLinkedBlocks(private val fragment: Fragment) {
+         hours.bind(binding.btnScheduleLink, binding.btnConfigureSchedule, groups)
+         binding.btnBlockMode.setOnClickListener { showModePicker() }
+         binding.btnAllowedGroups.setOnClickListener { showAllowedGroupsPicker() }
++        binding.btnAllowedWebsites.setOnClickListener { showAllowedWebsitesEditor() }
+         binding.btnSelectApps.setOnClickListener {
+             if (allAppsExcept.enabled) openAllowedAppsPicker() else openAppSelector()
+         }
+@@ -105,7 +107,12 @@ class AppGroupLinkedBlocks(private val fragment: Fragment) {
+         )
+         binding.tvAllAppsExceptNote.visibility = if (enabled) View.VISIBLE else View.GONE
+         binding.btnAllowedGroups.visibility = if (enabled) View.VISIBLE else View.GONE
++        binding.btnAllowedWebsites.visibility = if (enabled) View.VISIBLE else View.GONE
+         if (enabled) {
++            binding.btnAllowedWebsites.text = fragment.getString(
++                R.string.allowed_websites_count,
++                allAppsExcept.siteKeys().size
++            )
+             binding.btnSelectApps.text = fragment.getString(
+                 R.string.allowed_apps_count,
+                 allAppsExcept.allowedPackages.size
+@@ -172,6 +179,25 @@ class AppGroupLinkedBlocks(private val fragment: Fragment) {
+             .show()
+     }
+ 
++    /** Websites a browser that is not an allowed app may still show, one per line. */
++    private fun showAllowedWebsitesEditor() {
++        val context = fragment.context ?: return
++        val dialogBinding = DialogAllowedWebsitesBinding.inflate(fragment.layoutInflater)
++        dialogBinding.editAllowedWebsites.setText(allAppsExcept.allowedSites.joinToString("\n"))
++        MaterialAlertDialogBuilder(context)
++            .setTitle(R.string.allowed_websites_dialog_title)
++            .setView(dialogBinding.root)
++            .setPositiveButton(R.string.done) { _, _ ->
++                allAppsExcept = allAppsExcept.copy(
++                    allowedSites = dialogBinding.editAllowedWebsites.text?.toString().orEmpty()
++                        .lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
++                )
++                refresh()
++            }
++            .setNegativeButton(android.R.string.cancel, null)
++            .show()
++    }
++
+     private fun openAllowedAppsPicker() {
+         val intent = Intent(fragment.requireContext(), SelectAppsActivity::class.java).apply {
+             putStringArrayListExtra("PRE_SELECTED_APPS", ArrayList(allAppsExcept.allowedPackages))
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/LinkedBlocksUiText.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/LinkedBlocksUiText.kt
+index e6b22f0..01b24c3 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/LinkedBlocksUiText.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/LinkedBlocksUiText.kt
+@@ -77,9 +77,9 @@ fun Context.linkedBlocksWaitingLines(
+     val oldMode = before.allAppsExcept
+     val newMode = after.allAppsExcept
+     change(
+-        R.string.block_mode_dialog_title,
+-        getString(if (oldMode.enabled) R.string.block_mode_option_all_except else R.string.block_mode_option_selected),
+-        getString(if (newMode.enabled) R.string.block_mode_option_all_except else R.string.block_mode_option_selected)
++        R.string.block_mode_label,
++        getString(if (oldMode.enabled) R.string.block_mode_name_whitelist else R.string.block_mode_name_block),
++        getString(if (newMode.enabled) R.string.block_mode_name_whitelist else R.string.block_mode_name_block)
+     )
+     if (newMode.enabled) {
+         names(R.string.waiting_allowed_apps_removed, oldMode.allowedPackages - newMode.allowedPackages.toSet())
+@@ -87,6 +87,9 @@ fun Context.linkedBlocksWaitingLines(
+         if (oldMode.allowedGroupIds.toSet() != newMode.allowedGroupIds.toSet()) {
+             add(getString(R.string.waiting_allowed_groups_changed))
+         }
++        if (oldMode.siteKeys() != newMode.siteKeys()) {
++            add(getString(R.string.waiting_allowed_websites_changed))
++        }
+     }
+ }
+ 
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/LinkedBlocksResolver.kt b/app/src/main/java/neth/iecal/curbox/utils/LinkedBlocksResolver.kt
+index 175d4f3..3171e8e 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/LinkedBlocksResolver.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/LinkedBlocksResolver.kt
+@@ -153,6 +153,14 @@ object LinkedBlocksResolver {
+             o.selectedPackages.map(String::trim).none { it in newAllowed || it in neverBlocked }
+         }
+         if (!stillBlocked) return null
++        // A website that a browser [o] blocked could not show before lets more through. A group
++        // that blocked no browser Curbox can read had none to show it in.
++        val oldSites = when {
++            oldMode -> o.allAppsExcept.siteKeys()
++            o.selectedPackages.any { it.trim() in neth.iecal.curbox.hardcoded.URL_BAR_ID_LIST } -> o.quickBrowser.siteKeys()
++            else -> null
++        }
++        if (oldSites != null && !oldSites.containsAll(n.allAppsExcept.siteKeys())) return null
+         return o to n.copy(selectedPackages = o.selectedPackages, autoAddNewApps = o.autoAddNewApps)
+     }
+ 
+diff --git a/app/src/main/res/layout/dialog_allowed_websites.xml b/app/src/main/res/layout/dialog_allowed_websites.xml
+new file mode 100644
+index 0000000..adbdf2d
+--- /dev/null
++++ b/app/src/main/res/layout/dialog_allowed_websites.xml
+@@ -0,0 +1,37 @@
++<?xml version="1.0" encoding="utf-8"?>
++<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content">
++
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:orientation="vertical"
++        android:paddingHorizontal="24dp"
++        android:paddingTop="8dp">
++
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:text="@string/allowed_websites_note"
++            android:textAppearance="?attr/textAppearanceBodySmall"
++            android:textColor="?attr/colorOnSurfaceVariant" />
++
++        <com.google.android.material.textfield.TextInputLayout
++            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp"
++            android:layout_marginBottom="8dp"
++            android:hint="@string/allowed_websites_hint">
++
++            <com.google.android.material.textfield.TextInputEditText
++                android:id="@+id/edit_allowed_websites"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:gravity="top"
++                android:inputType="textUri|textMultiLine"
++                android:minLines="3" />
++        </com.google.android.material.textfield.TextInputLayout>
++    </LinearLayout>
++</ScrollView>
+diff --git a/app/src/main/res/layout/fragment_create_app_group.xml b/app/src/main/res/layout/fragment_create_app_group.xml
+index fb24878..f774dc3 100644
+--- a/app/src/main/res/layout/fragment_create_app_group.xml
++++ b/app/src/main/res/layout/fragment_create_app_group.xml
+@@ -127,6 +127,20 @@
+                 app:icon="@drawable/ic_app_blocker_aesthetic"
+                 app:iconTint="?attr/colorPrimary" />
+ 
++            <com.google.android.material.button.MaterialButton
++                android:id="@+id/btn_allowed_websites"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginBottom="8dp"
++                android:minHeight="60dp"
++                android:text="@string/allowed_websites_dialog_title"
++                android:textColor="?attr/colorOnSurface"
++                android:visibility="gone"
++                app:backgroundTint="?attr/colorSurfaceContainer"
++                app:cornerRadius="16dp"
++                app:icon="@drawable/ic_reducers"
++                app:iconTint="?attr/colorPrimary" />
++
+             <com.google.android.material.button.MaterialButton
+                 android:id="@+id/btn_quick_browser"
+                 android:layout_width="match_parent"
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 116fa06..f1e12e2 100755
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -440,12 +440,12 @@
+     <string name="linked_hours_deleted_source">a deleted block</string>
+     <string name="linked_hours_none_available">There is no other block to pick yet. Blocks that already use another block\'s hours can\'t be picked.</string>
+     <string name="linked_hours_has_followers">%1$s use this block\'s hours, so it keeps its own schedule. A block can\'t share its hours and use another block\'s hours at the same time.</string>
+-    <string name="block_mode_selected">Blocks: the apps you pick</string>
+-    <string name="block_mode_all_except">Blocks: all apps except allowed ones</string>
+-    <string name="block_mode_dialog_title">What this group blocks</string>
+-    <string name="block_mode_option_selected">Only the apps I pick</string>
+-    <string name="block_mode_option_all_except">All apps except the ones I allow</string>
+-    <string name="all_apps_except_note">Phone, home screen, keyboard, Settings and Curbox always stay open. Apps you install later are blocked too. Pause blocked apps does not gray them out: the warning screen blocks them instead.</string>
++    <string name="block_mode_selected">Block Mode: blocks the apps and websites you pick</string>
++    <string name="block_mode_all_except">Whitelist Mode: blocks all apps except the ones you allow</string>
++    <string name="block_mode_dialog_title">Block Mode or Whitelist Mode</string>
++    <string name="block_mode_option_selected">Block Mode: only the apps and websites I pick</string>
++    <string name="block_mode_option_all_except">Whitelist Mode: all apps except the ones I allow</string>
++    <string name="all_apps_except_note">Phone, home screen, keyboard, Settings and Curbox always stay open. Apps you install later are blocked too. A browser you don\'t allow opens only on the allowed websites. Pause blocked apps does not gray them out: the warning screen blocks them instead.</string>
+     <string name="allowed_apps_count">Allowed apps (%1$d)</string>
+     <string name="allowed_groups_none">Also allow apps in: no groups</string>
+     <string name="allowed_groups_some">Also allow apps in: %1$s</string>
+@@ -2368,4 +2368,14 @@
+     <string name="reenable_blocks_choice_always">Always</string>
+     <string name="reenable_blocks_choice_never">Never</string>
+     <string name="reenable_blocks_list_status">Auto re-enables at %1$s</string>
++
++    <!-- Block Mode and Whitelist Mode -->
++    <string name="block_mode_label">Mode</string>
++    <string name="block_mode_name_block">Block Mode</string>
++    <string name="block_mode_name_whitelist">Whitelist Mode</string>
++    <string name="allowed_websites_count">Allowed websites (%1$d)</string>
++    <string name="allowed_websites_dialog_title">Allowed websites</string>
++    <string name="allowed_websites_note">A browser that is not an allowed app opens only on these websites. Going to any other website brings the warning back. Leave the browser out of Allowed apps: an allowed browser can open every website.</string>
++    <string name="allowed_websites_hint">One website per line, like docs.example.com</string>
++    <string name="waiting_allowed_websites_changed">Allowed websites changed</string>
+ </resources>
+diff --git a/app/src/test/java/neth/iecal/curbox/utils/WhitelistWebsitesTest.kt b/app/src/test/java/neth/iecal/curbox/utils/WhitelistWebsitesTest.kt
+new file mode 100644
+index 0000000..0cb3793
+--- /dev/null
++++ b/app/src/test/java/neth/iecal/curbox/utils/WhitelistWebsitesTest.kt
+@@ -0,0 +1,120 @@
++package neth.iecal.curbox.utils
++
++import com.google.gson.Gson
++import neth.iecal.curbox.blockers.AllowedSites
++import neth.iecal.curbox.blockers.QuickBrowserDecision
++import neth.iecal.curbox.data.models.AllAppsExceptConfig
++import neth.iecal.curbox.data.models.AppGroup
++import neth.iecal.curbox.data.models.AppGroupConfig
++import neth.iecal.curbox.data.models.AppTimeConfig
++import neth.iecal.curbox.data.models.AppUsageConfig
++import neth.iecal.curbox.data.models.QuickBrowserConfig
++import neth.iecal.curbox.trackers.WebsiteObservation
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Whitelist Mode ("all apps except") has its own allowed websites: a browser the group blocks
++ * still opens on them, and allowing one more is a weaker change for the settings change delay.
++ */
++class WhitelistWebsitesTest {
++
++    private val chrome = "com.android.chrome"
++
++    private fun group(
++        apps: List<String> = emptyList(),
++        whitelist: AllAppsExceptConfig = AllAppsExceptConfig(),
++        staysOpen: List<String> = emptyList()
++    ) = AppGroup(
++        id = "g",
++        name = "g",
++        isActive = true,
++        selectedPackages = apps,
++        config = AppGroupConfig(schedule = AppTimeConfig.allDay(), usage = AppUsageConfig(uniformLimit = 0)),
++        allAppsExcept = whitelist,
++        quickBrowser = QuickBrowserConfig(allowedSites = staysOpen)
++    )
++
++    private fun whitelist(vararg sites: String, apps: List<String> = listOf("maps")) =
++        AllAppsExceptConfig(enabled = true, allowedPackages = apps, allowedSites = sites.toList())
++
++    private fun ok(old: AppGroup, new: AppGroup) = RestrictionComparator.appGroups(listOf(old), listOf(new))
++
++    private fun site(url: String) = WebsiteObservation(chrome, url.substringBefore('/'), url)
++
++    @Test
++    fun eachModeUsesItsOwnWebsites() {
++        val blockMode = group(apps = listOf(chrome), whitelist = whitelist("docs.example.com").copy(enabled = false),
++            staysOpen = listOf("menu.example.com"))
++        assertEquals(listOf("menu.example.com"), AllowedSites.sitesOf(blockMode))
++        val whitelistMode = blockMode.copy(allAppsExcept = blockMode.allAppsExcept.copy(enabled = true))
++        assertEquals(listOf("docs.example.com"), AllowedSites.sitesOf(whitelistMode))
++        // A whitelist group without websites lets no website through
++        assertNull(AllowedSites.compile(AllowedSites.sitesOf(group(whitelist = whitelist()))))
++    }
++
++    @Test
++    fun aBlockedBrowserOpensOnlyOnAllowedWebsites() {
++        val patterns = AllowedSites.compile(AllowedSites.sitesOf(group(whitelist = whitelist("docs.example.com", " "))))!!
++        assertEquals(
++            QuickBrowserDecision.LET_THROUGH,
++            AllowedSites.decide(patterns, chrome, site("docs.example.com/guide"), 0L, 10_000L)
++        )
++        assertEquals(
++            QuickBrowserDecision.APPLY_RULES,
++            AllowedSites.decide(patterns, chrome, site("youtube.com/results?q=docs.example.com"), 0L, 10_000L)
++        )
++        // No address read yet: a short wait, then the group's rules
++        assertEquals(QuickBrowserDecision.WAIT, AllowedSites.decide(patterns, chrome, null, 1_000L, 2_000L))
++        assertEquals(
++            QuickBrowserDecision.APPLY_RULES,
++            AllowedSites.decide(patterns, chrome, null, 1_000L, 1_000L + AllowedSites.FIRST_READ_WAIT_MS)
++        )
++    }
++
++    @Test
++    fun allowingOneMoreWebsiteIsWeaker() {
++        val old = group(whitelist = whitelist("docs.example.com"))
++        assertTrue(ok(old, old))
++        assertFalse(ok(old, group(whitelist = whitelist("docs.example.com", "news.example.com"))))
++        assertFalse(ok(old, group(whitelist = whitelist("news.example.com"))))
++        // Removing one, or writing the same one differently, is not
++        assertTrue(ok(old, group(whitelist = whitelist())))
++        assertTrue(ok(old, group(whitelist = whitelist(" Docs.Example.com "))))
++        val none = group(whitelist = whitelist())
++        assertFalse(ok(none, old))
++    }
++
++    @Test
++    fun switchingToWhitelistModeWithWebsites() {
++        // The group blocked Chrome fully: a website it may now show is weaker
++        val blockedChrome = group(apps = listOf(chrome))
++        assertTrue(ok(blockedChrome, group(apps = listOf(chrome), whitelist = whitelist())))
++        assertFalse(ok(blockedChrome, group(apps = listOf(chrome), whitelist = whitelist("docs.example.com"))))
++        // Unless Chrome could already show it
++        val chromeWithSite = group(apps = listOf(chrome), staysOpen = listOf("docs.example.com"))
++        assertTrue(ok(chromeWithSite, group(apps = listOf(chrome), whitelist = whitelist("docs.example.com"))))
++        assertFalse(ok(chromeWithSite, group(apps = listOf(chrome), whitelist = whitelist("docs.example.com", "x.com"))))
++        // The group blocked no browser before, so blocking them all except on a website is stricter
++        val blockedAGame = group(apps = listOf("game"))
++        assertTrue(ok(blockedAGame, group(apps = listOf("game"), whitelist = whitelist("docs.example.com"))))
++    }
++
++    @Test
++    fun switchingBackToBlockModeIsWeaker() {
++        val old = group(apps = listOf("game"), whitelist = whitelist("docs.example.com"))
++        assertFalse(ok(old, old.copy(allAppsExcept = old.allAppsExcept.copy(enabled = false))))
++    }
++
++    @Test
++    fun settingsFromBeforeThisFeatureHaveNoAllowedWebsites() {
++        val old = Gson().fromJson("""{"enabled":true,"allowedPackages":["maps"]}""", AllAppsExceptConfig::class.java)
++        assertTrue(old.allowedSites.isEmpty())
++        assertTrue(old.siteKeys().isEmpty())
++        val saved = Gson().fromJson(Gson().toJson(whitelist("docs.example.com")), AllAppsExceptConfig::class.java)
++        assertEquals(setOf("docs.example.com"), saved.siteKeys())
++    }
++}
+-- 
+2.43.0
+

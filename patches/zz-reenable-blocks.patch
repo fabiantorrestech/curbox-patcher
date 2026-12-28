@@ -1,10 +1,12 @@
-From dee62515b5ff2dc37387cebe2914e1c7e58d37bb Mon Sep 17 00:00:00 2001
+From d942d1dd89ff3d11a40f8f101a09c882a0bf5275 Mon Sep 17 00:00:00 2001
 From: Curbox Patcher <curbox-patcher@example.invalid>
 Date: Sun, 27 Dec 2026 18:01:41 -0600
-Subject: [PATCH] feat(app blocker): blocks left off turn back on at day end
+Subject: [PATCH] feat(app blocker): Auto Re-enable, blocks left off turn back
+ on at day end
 
 A block that is switched off and left off turns back on at the next day end
-(the unlock waits' day end, set per weekday). There is one main switch
+(the unlock waits' day end, set per weekday). The app calls it Auto Re-enable.
+There is one main switch
 (Reducers > Advanced > Unlock waits) and a choice per block in its editor:
 main setting, always or never. By default a block's own choice wins; a
 setting lets the main switch decide for every block instead.
@@ -1130,7 +1132,7 @@ index c38dca8..c6e9150 100644
              android:layout_width="match_parent"
              android:layout_height="wrap_content"
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index d1c4a46..a08ed05 100755
+index d1c4a46..116fa06 100755
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -2309,7 +2309,7 @@
@@ -1138,7 +1140,7 @@ index d1c4a46..a08ed05 100755
      <string name="change_delay_field_unlock_overlap">Unlock waits when blocks overlap</string>
      <string name="unlock_gap_title">Unlock waits</string>
 -    <string name="unlock_gap_card_subtitle">When your day ends, overlapping blocks and your emergency password</string>
-+    <string name="unlock_gap_card_subtitle">When your day ends, turning blocks back on, overlapping blocks and your emergency password</string>
++    <string name="unlock_gap_card_subtitle">When your day ends, Auto Re-enable, overlapping blocks and your emergency password</string>
      <string name="unlock_gap_help_popup">App groups can add a cooldown after each unlock and a wait before Proceed that grows with each unlock. Here you pick when your day ends, so the waits start small again, and what happens when two blocks overlap. You can also set an emergency password that unlocks right away.</string>
      <string name="unlock_gap_day_end_title">When your day ends</string>
      <string name="unlock_gap_day_end_desc">The waits start over at this time, or earlier when a block\'s hours end. A late time like 3:00 counts as the same night. Example: Friday at 4:00 means Saturday at 4:00 in the morning.</string>
@@ -1148,25 +1150,25 @@ index d1c4a46..a08ed05 100755
      <string name="waiting_emergency_per_day">Emergency unlocks per day</string>
 +
 +    <!-- Turn blocks back on at day end -->
-+    <string name="change_delay_field_reenable_blocks">Turning blocks back on at day end</string>
-+    <string name="reenable_blocks_title">Blocks you switch off</string>
-+    <string name="reenable_blocks_switch">Turn blocks back on at day end</string>
++    <string name="change_delay_field_reenable_blocks">Auto Re-enable</string>
++    <string name="reenable_blocks_title">Auto Re-enable</string>
++    <string name="reenable_blocks_switch">Auto re-enable blocks at day end</string>
 +    <string name="reenable_blocks_switch_desc">A block you switch off and leave off turns back on at the next day end, set above. A timed break keeps its own end time.</string>
 +    <string name="reenable_blocks_wins_title">When a block has its own setting</string>
 +    <string name="reenable_blocks_wins_block">The block\'s setting wins</string>
 +    <string name="reenable_blocks_wins_main">This switch wins</string>
-+    <string name="reenable_blocks_wins_block_desc">A block set to Always or Never does that. Every other block follows this switch. Set it per block in the block\'s editor.</string>
++    <string name="reenable_blocks_wins_block_desc">A block set to Always or Never does that. Every other block follows this switch. Set it per block under Auto Re-enable in the block\'s editor.</string>
 +    <string name="reenable_blocks_wins_main_desc">Every block follows this switch, whatever its own setting says.</string>
-+    <string name="reenable_blocks_row_title">Turn back on at day end</string>
-+    <string name="reenable_blocks_row">Turn back on at day end: %1$s</string>
-+    <string name="reenable_blocks_row_main_wins_on">Turn back on at day end: on (the main switch decides)</string>
-+    <string name="reenable_blocks_row_main_wins_off">Turn back on at day end: off (the main switch decides)</string>
++    <string name="reenable_blocks_row_title">Auto Re-enable</string>
++    <string name="reenable_blocks_row">Auto Re-enable: %1$s</string>
++    <string name="reenable_blocks_row_main_wins_on">Auto Re-enable: on (the main switch decides)</string>
++    <string name="reenable_blocks_row_main_wins_off">Auto Re-enable: off (the main switch decides)</string>
 +    <string name="reenable_blocks_choice_main">Main setting</string>
 +    <string name="reenable_blocks_choice_main_on">Main setting (on)</string>
 +    <string name="reenable_blocks_choice_main_off">Main setting (off)</string>
 +    <string name="reenable_blocks_choice_always">Always</string>
 +    <string name="reenable_blocks_choice_never">Never</string>
-+    <string name="reenable_blocks_list_status">Turns back on at %1$s</string>
++    <string name="reenable_blocks_list_status">Auto re-enables at %1$s</string>
  </resources>
 diff --git a/app/src/test/java/neth/iecal/curbox/utils/ReenableBlocksRulesTest.kt b/app/src/test/java/neth/iecal/curbox/utils/ReenableBlocksRulesTest.kt
 new file mode 100644
