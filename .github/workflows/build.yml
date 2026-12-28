@@ -76,9 +76,12 @@ jobs:
           # (it compares tags, and a re-published tag looks unchanged). The number counts the
           # commits on main that changed patches/, so it only grows when built from main's full,
           # never rewritten history. Anything else could reuse a number and skip new patches.
+          # TEST BRANCH ONLY (do not merge): a run on a branch other than main makes a test build.
+          # It gets its own release name, is a pre-release, and is never sent to the app hub.
+          TEST_BUILD=false
           if [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "::error::Releases are built only from main (this run is on $GITHUB_REF). Run the workflow on main."
-            exit 1
+            TEST_BUILD=true
+            echo "Test build from $GITHUB_REF: a pre-release that is not sent to the app hub." >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
             echo "::error::The checkout is shallow, so the patch set number would be wrong."
@@ -86,6 +89,7 @@ jobs:
           fi
           PATCH_SET="$(git rev-list --count HEAD -- patches/)"
           OUT="${TAG}-grayscale-p${PATCH_SET}"
+          if [ "$TEST_BUILD" = "true" ]; then OUT="${OUT}-test"; fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "out=$OUT" >> "$GITHUB_OUTPUT"
           echo "patch_set=$PATCH_SET" >> "$GITHUB_OUTPUT"
@@ -106,6 +110,7 @@ jobs:
           else
             LATEST_BUILD=true
           fi
+          if [ "$TEST_BUILD" = "true" ]; then LATEST_BUILD=false; fi
           echo "latest=$LATEST_BUILD" >> "$GITHUB_OUTPUT"
 
           if gh release view "$OUT" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && [ "$INPUT_FORCE" != "true" ]; then
