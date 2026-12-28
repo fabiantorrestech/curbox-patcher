@@ -1,0 +1,363 @@
+From 491cb21810cd02f6b0166f50ec18ed43c0122bfa Mon Sep 17 00:00:00 2001
+From: Curbox Patcher <curbox-patcher@example.invalid>
+Date: Sun, 27 Dec 2026 22:41:37 -0600
+Subject: [PATCH] feat(app blocker): Block Mode and Whitelist Mode names, Allow
+ certain websites switch
+
+The group editor's "What this group blocks" choice is now called Block Mode
+(only the apps and websites you pick) and Whitelist Mode (all apps except the
+ones you allow, formerly "all apps except"). Nothing about the modes changed.
+
+In Block Mode, a group that blocks a browser gets an "Allow certain websites"
+switch in place of the always visible Quick browser windows row. Off, the
+browser is blocked in full. On, the row appears with the same three choices
+as before: quick windows other apps open, web apps, and websites that stay
+open.
+
+- QuickBrowserConfig.allowCertainWebsites, default true, so groups saved
+  before the switch keep what they let through. A group made in the editor
+  starts with it off.
+- QuickBrowserConfig.effective() is what applies: the blocker and the
+  settings change delay both read it. Turning the switch off is stricter;
+  turning it on waits when it lets something through.
+- The choices are kept while the switch is off.
+---
+ .../neth/iecal/curbox/blockers/AppBlocker.kt  |  7 +-
+ .../curbox/data/models/QuickBrowserConfig.kt  | 14 +++-
+ .../appBlocker/CreateAppGroupFragment.kt      |  2 +-
+ .../appBlocker/LinkedBlocksUiText.kt          |  6 +-
+ .../appBlocker/QuickBrowserRow.kt             | 33 ++++++--
+ .../iecal/curbox/ui/views/QuickBrowserText.kt |  6 ++
+ .../res/layout/fragment_create_app_group.xml  | 12 +++
+ app/src/main/res/values/strings.xml           | 16 ++--
+ .../curbox/utils/AllowCertainWebsitesTest.kt  | 77 +++++++++++++++++++
+ 9 files changed, 153 insertions(+), 20 deletions(-)
+ create mode 100644 app/src/test/java/neth/iecal/curbox/utils/AllowCertainWebsitesTest.kt
+
+diff --git a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+index 4441461..8f61d5a 100644
+--- a/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/blockers/AppBlocker.kt
+@@ -457,11 +457,14 @@ class AppBlocker(private val launcherSuspender: LauncherSuspender? = null) : Bas
+                 }
+ 
+                 // An "all apps except" group has no quick window row in its editor, so it never lets them through.
++                // A group with "Allow certain websites" off lets nothing through either.
+                 quickBrowser.groupConfigs = groups.associate {
+-                    it.id to if (it.allAppsExcept.enabled) it.quickBrowser.copy(isEnabled = false) else it.quickBrowser
++                    it.id to if (it.allAppsExcept.enabled) it.quickBrowser.copy(isEnabled = false) else it.quickBrowser.effective()
+                 }
+                 val sitePatterns = groups.filter { !it.allAppsExcept.enabled }
+-                    .mapNotNull { group -> AllowedSites.compile(group.quickBrowser.allowedSites)?.let { group.id to it } }
++                    .mapNotNull { group ->
++                        AllowedSites.compile(group.quickBrowser.effective().allowedSites)?.let { group.id to it }
++                    }
+                     .toMap()
+                 handler.post { allowedSitePatterns = sitePatterns }
+                 // The share sheet and permission dialog are not leaving the app either.
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt
+index e8ced72..7fefaef 100644
+--- a/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt
++++ b/app/src/main/java/neth/iecal/curbox/data/models/QuickBrowserConfig.kt
+@@ -26,15 +26,27 @@ data class QuickBrowserConfig(
+      * quick windows are on or not.
+      */
+     val allowedSites: List<String> = emptyList(),
++    /**
++     * "Allow certain websites": the switch over everything above. Off, the browser is blocked
++     * in full, and the choices above are kept for when it is turned on again. Settings saved
++     * before the switch existed read as on, so they keep what they let through.
++     */
++    val allowCertainWebsites: Boolean = true,
+ ) {
+     /** The patterns that count, trimmed and in lower case. */
+     fun siteKeys(): Set<String> = allowedSites.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+ 
++    /** What applies right now: with [allowCertainWebsites] off, nothing is let through. */
++    fun effective(): QuickBrowserConfig =
++        if (allowCertainWebsites) this else copy(isEnabled = false, allowedSites = emptyList())
++
+     /**
+      * True when this config lets through no more than [old] does, so the change is not weaker.
+      * Used by the settings change delay.
+      */
+-    fun allowsNoMoreThan(old: QuickBrowserConfig): Boolean {
++    fun allowsNoMoreThan(old: QuickBrowserConfig): Boolean = effective().letsThroughNoMoreThan(old.effective())
++
++    private fun letsThroughNoMoreThan(old: QuickBrowserConfig): Boolean {
+         // A website that was not allowed before lets more through.
+         if (!old.siteKeys().containsAll(siteKeys())) return false
+         if (!isEnabled) return true
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
+index e8c76e9..d1fee27 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
+@@ -129,7 +129,7 @@ class CreateAppGroupFragment : Fragment() {
+         }
+ 
+         binding.btnSelectApps.setOnClickListener { openAppSelector() }
+-        quickBrowserRow.bind(binding.btnQuickBrowser)
++        quickBrowserRow.bind(binding.btnQuickBrowser, binding.switchAllowWebsites)
+         reenableRow.bind(binding.btnReenable)
+         viewLifecycleOwner.lifecycleScope.launch {
+             viewModel.reenablePrefs.collectLatest { reenableRow.prefs = it }
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/LinkedBlocksUiText.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/LinkedBlocksUiText.kt
+index e6b22f0..acee4c5 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/LinkedBlocksUiText.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/LinkedBlocksUiText.kt
+@@ -77,9 +77,9 @@ fun Context.linkedBlocksWaitingLines(
+     val oldMode = before.allAppsExcept
+     val newMode = after.allAppsExcept
+     change(
+-        R.string.block_mode_dialog_title,
+-        getString(if (oldMode.enabled) R.string.block_mode_option_all_except else R.string.block_mode_option_selected),
+-        getString(if (newMode.enabled) R.string.block_mode_option_all_except else R.string.block_mode_option_selected)
++        R.string.block_mode_label,
++        getString(if (oldMode.enabled) R.string.block_mode_name_whitelist else R.string.block_mode_name_block),
++        getString(if (newMode.enabled) R.string.block_mode_name_whitelist else R.string.block_mode_name_block)
+     )
+     if (newMode.enabled) {
+         names(R.string.waiting_allowed_apps_removed, oldMode.allowedPackages - newMode.allowedPackages.toSet())
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/QuickBrowserRow.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/QuickBrowserRow.kt
+index a9f7830..c82f85f 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/QuickBrowserRow.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/QuickBrowserRow.kt
+@@ -10,6 +10,7 @@ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.LifecycleEventObserver
+ import com.google.android.material.button.MaterialButton
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder
++import com.google.android.material.materialswitch.MaterialSwitch
+ import neth.iecal.curbox.R
+ import neth.iecal.curbox.data.models.QuickBrowserConfig
+ import neth.iecal.curbox.data.models.QuickBrowserOpenerMode
+@@ -19,20 +20,25 @@ import neth.iecal.curbox.ui.views.QuickBrowserText
+ import neth.iecal.curbox.utils.QuickBrowserApps
+ 
+ /**
+- * The "Quick browser windows" row of the app group editor and its dialog. The row shows only
+- * when the group blocks a browser that has quick windows.
++ * The "Allow certain websites" switch of the app group editor, with the row and dialog that
++ * say what is allowed. Both show only when the group blocks a browser that has quick windows,
++ * and the row only while the switch is on.
+  * Create it as a fragment property so the app picker launcher is registered in time.
+  */
+ class QuickBrowserRow(private val fragment: Fragment) {
+ 
+-    /** The group's setting as edited so far. Saved with the group. */
+-    var config = QuickBrowserConfig()
++    /**
++     * The group's setting as edited so far. Saved with the group. A new group starts with
++     * "Allow certain websites" off, so nothing is let through until the user chooses to.
++     */
++    var config = QuickBrowserConfig(allowCertainWebsites = false)
+         set(value) {
+             field = value
+             refresh()
+         }
+ 
+     private var row: MaterialButton? = null
++    private var allowSwitch: MaterialSwitch? = null
+     private var selectedApps: List<String> = emptyList()
+     // The open dialog, so the app picker result can refresh it
+     private var dialogBinding: DialogQuickBrowserBinding? = null
+@@ -50,11 +56,18 @@ class QuickBrowserRow(private val fragment: Fragment) {
+         dialogBinding?.let(::bindDialog)
+     }
+ 
+-    fun bind(row: MaterialButton) {
++    fun bind(row: MaterialButton, allowSwitch: MaterialSwitch) {
+         this.row = row
++        this.allowSwitch = allowSwitch
+         row.setOnClickListener { showDialog() }
++        allowSwitch.setOnCheckedChangeListener { _, isChecked ->
++            if (isChecked != config.allowCertainWebsites) config = config.copy(allowCertainWebsites = isChecked)
++        }
+         fragment.viewLifecycleOwner.lifecycle.addObserver(LifecycleEventObserver { _, event ->
+-            if (event == Lifecycle.Event.ON_DESTROY) this.row = null
++            if (event == Lifecycle.Event.ON_DESTROY) {
++                this.row = null
++                this.allowSwitch = null
++            }
+         })
+         refresh()
+     }
+@@ -68,7 +81,11 @@ class QuickBrowserRow(private val fragment: Fragment) {
+         val row = row ?: return
+         val packageManager = row.context.packageManager
+         val hasBrowser = selectedApps.any { QuickBrowserApps.supportsQuickWindows(packageManager, it) }
+-        row.visibility = if (hasBrowser) View.VISIBLE else View.GONE
++        allowSwitch?.let {
++            it.visibility = if (hasBrowser) View.VISIBLE else View.GONE
++            if (it.isChecked != config.allowCertainWebsites) it.isChecked = config.allowCertainWebsites
++        }
++        row.visibility = if (hasBrowser && config.allowCertainWebsites) View.VISIBLE else View.GONE
+         val value = QuickBrowserText.value(row.context, config)
+         val sites = config.siteKeys().size
+         row.text = if (sites == 0) {
+@@ -111,7 +128,7 @@ class QuickBrowserRow(private val fragment: Fragment) {
+         }
+ 
+         MaterialAlertDialogBuilder(fragment.requireContext())
+-            .setTitle(R.string.quick_browser_title)
++            .setTitle(R.string.allow_certain_websites_switch)
+             .setView(binding.root)
+             .setPositiveButton(R.string.done, null)
+             .setOnDismissListener {
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/views/QuickBrowserText.kt b/app/src/main/java/neth/iecal/curbox/ui/views/QuickBrowserText.kt
+index d9689e6..0db1717 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/views/QuickBrowserText.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/views/QuickBrowserText.kt
+@@ -24,6 +24,12 @@ object QuickBrowserText {
+         val oldValue = value(context, before)
+         val newValue = value(context, after)
+         return buildList {
++            if (before.allowCertainWebsites != after.allowCertainWebsites) {
++                add(change(
++                    context, R.string.allow_certain_websites_switch,
++                    onOff(context, before.allowCertainWebsites), onOff(context, after.allowCertainWebsites)
++                ))
++            }
+             if (oldValue != newValue) {
+                 add(change(context, R.string.quick_browser_title, oldValue, newValue))
+             } else if (pickedOpeners(before) != pickedOpeners(after)) {
+diff --git a/app/src/main/res/layout/fragment_create_app_group.xml b/app/src/main/res/layout/fragment_create_app_group.xml
+index fb24878..19813e5 100644
+--- a/app/src/main/res/layout/fragment_create_app_group.xml
++++ b/app/src/main/res/layout/fragment_create_app_group.xml
+@@ -127,6 +127,18 @@
+                 app:icon="@drawable/ic_app_blocker_aesthetic"
+                 app:iconTint="?attr/colorPrimary" />
+ 
++            <com.google.android.material.materialswitch.MaterialSwitch
++                android:id="@+id/switch_allow_websites"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginBottom="8dp"
++                android:minHeight="48dp"
++                android:paddingHorizontal="4dp"
++                android:text="@string/allow_certain_websites_switch"
++                android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
++                android:textColor="?attr/colorOnSurface"
++                android:visibility="gone" />
++
+             <com.google.android.material.button.MaterialButton
+                 android:id="@+id/btn_quick_browser"
+                 android:layout_width="match_parent"
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 116fa06..d1170e9 100755
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -440,11 +440,11 @@
+     <string name="linked_hours_deleted_source">a deleted block</string>
+     <string name="linked_hours_none_available">There is no other block to pick yet. Blocks that already use another block\'s hours can\'t be picked.</string>
+     <string name="linked_hours_has_followers">%1$s use this block\'s hours, so it keeps its own schedule. A block can\'t share its hours and use another block\'s hours at the same time.</string>
+-    <string name="block_mode_selected">Blocks: the apps you pick</string>
+-    <string name="block_mode_all_except">Blocks: all apps except allowed ones</string>
+-    <string name="block_mode_dialog_title">What this group blocks</string>
+-    <string name="block_mode_option_selected">Only the apps I pick</string>
+-    <string name="block_mode_option_all_except">All apps except the ones I allow</string>
++    <string name="block_mode_selected">Block Mode: blocks the apps and websites you pick</string>
++    <string name="block_mode_all_except">Whitelist Mode: blocks all apps except the ones you allow</string>
++    <string name="block_mode_dialog_title">Block Mode or Whitelist Mode</string>
++    <string name="block_mode_option_selected">Block Mode: only the apps and websites I pick</string>
++    <string name="block_mode_option_all_except">Whitelist Mode: all apps except the ones I allow</string>
+     <string name="all_apps_except_note">Phone, home screen, keyboard, Settings and Curbox always stay open. Apps you install later are blocked too. Pause blocked apps does not gray them out: the warning screen blocks them instead.</string>
+     <string name="allowed_apps_count">Allowed apps (%1$d)</string>
+     <string name="allowed_groups_none">Also allow apps in: no groups</string>
+@@ -2368,4 +2368,10 @@
+     <string name="reenable_blocks_choice_always">Always</string>
+     <string name="reenable_blocks_choice_never">Never</string>
+     <string name="reenable_blocks_list_status">Auto re-enables at %1$s</string>
++
++    <!-- Block Mode and Whitelist Mode, and the Allow certain websites switch -->
++    <string name="block_mode_label">Mode</string>
++    <string name="block_mode_name_block">Block Mode</string>
++    <string name="block_mode_name_whitelist">Whitelist Mode</string>
++    <string name="allow_certain_websites_switch">Allow certain websites</string>
+ </resources>
+diff --git a/app/src/test/java/neth/iecal/curbox/utils/AllowCertainWebsitesTest.kt b/app/src/test/java/neth/iecal/curbox/utils/AllowCertainWebsitesTest.kt
+new file mode 100644
+index 0000000..c9cebe0
+--- /dev/null
++++ b/app/src/test/java/neth/iecal/curbox/utils/AllowCertainWebsitesTest.kt
+@@ -0,0 +1,77 @@
++package neth.iecal.curbox.utils
++
++import com.google.gson.Gson
++import neth.iecal.curbox.blockers.AllowedSites
++import neth.iecal.curbox.data.models.AppGroup
++import neth.iecal.curbox.data.models.AppGroupConfig
++import neth.iecal.curbox.data.models.AppTimeConfig
++import neth.iecal.curbox.data.models.AppUsageConfig
++import neth.iecal.curbox.data.models.QuickBrowserConfig
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * "Allow certain websites" is the switch over a blocked browser's quick windows, web apps and
++ * websites that stay open. Off, nothing is let through; turning it on is a weaker change.
++ */
++class AllowCertainWebsitesTest {
++
++    private fun group(quickBrowser: QuickBrowserConfig) = AppGroup(
++        id = "g",
++        name = "g",
++        isActive = true,
++        selectedPackages = listOf("org.mozilla.firefox"),
++        config = AppGroupConfig(schedule = AppTimeConfig.allDay(), usage = AppUsageConfig(uniformLimit = 0)),
++        quickBrowser = quickBrowser
++    )
++
++    private fun ok(old: QuickBrowserConfig, new: QuickBrowserConfig) =
++        RestrictionComparator.appGroups(listOf(group(old)), listOf(group(new)))
++
++    private val on = QuickBrowserConfig(allowedSites = listOf("menu.example.com"))
++    private val off = on.copy(allowCertainWebsites = false)
++
++    @Test
++    fun switchedOffNothingIsLetThroughButTheChoicesAreKept() {
++        val effective = off.effective()
++        assertFalse(effective.isEnabled)
++        assertTrue(effective.allowedSites.isEmpty())
++        assertNull(AllowedSites.compile(effective.allowedSites))
++        // The stored choices come back when it is turned on again
++        assertEquals(listOf("menu.example.com"), off.allowedSites)
++        assertEquals(on, off.copy(allowCertainWebsites = true).effective())
++        assertEquals(off.effective(), off.effective().effective())
++    }
++
++    @Test
++    fun turningItOffIsStricterAndTurningItOnIsWeaker() {
++        assertTrue(ok(on, off))
++        assertFalse(ok(off, on))
++        assertTrue(ok(off, off))
++        // While it is off, changing the kept choices lets nothing more through
++        assertTrue(ok(off, off.copy(allowedSites = listOf("menu.example.com", "x.com"))))
++        // Turning it on with nothing to let through is not weaker
++        val nothing = QuickBrowserConfig(isEnabled = false, allowCertainWebsites = false)
++        assertTrue(ok(nothing, nothing.copy(allowCertainWebsites = true)))
++    }
++
++    @Test
++    fun whileOnTheUsualRulesApply() {
++        assertFalse(ok(on, on.copy(allowedSites = listOf("menu.example.com", "x.com"))))
++        assertTrue(ok(on, on.copy(allowedSites = emptyList())))
++        assertTrue(ok(on, on.copy(isEnabled = false)))
++        assertFalse(ok(on.copy(isEnabled = false), on))
++    }
++
++    @Test
++    fun settingsFromBeforeTheSwitchKeepWhatTheyLetThrough() {
++        val old = Gson().fromJson("""{"isEnabled":true,"allowedSites":["menu.example.com"]}""", QuickBrowserConfig::class.java)
++        assertTrue(old.allowCertainWebsites)
++        assertEquals(old, old.effective())
++        val saved = Gson().fromJson(Gson().toJson(off), QuickBrowserConfig::class.java)
++        assertFalse(saved.allowCertainWebsites)
++    }
++}
+-- 
+2.43.0
+
