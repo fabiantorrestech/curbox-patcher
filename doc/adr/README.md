@@ -5,6 +5,7 @@
 
 | ADR | Title | Status | Supersedes |
 | --- | --- | --- | --- |
+| [0003](0003-blocks-that-turn-back-on-count-for-the-change-delay.md) | Blocks that turn back on count for the settings change delay | Proposed | — |
 | [0002](0002-separate-database-for-the-notification-filter.md) | Separate database for the notification filter | Proposed | — |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted | — |
 

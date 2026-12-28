@@ -1,0 +1,1518 @@
+From dee62515b5ff2dc37387cebe2914e1c7e58d37bb Mon Sep 17 00:00:00 2001
+From: Curbox Patcher <curbox-patcher@example.invalid>
+Date: Sun, 27 Dec 2026 18:01:41 -0600
+Subject: [PATCH] feat(app blocker): blocks left off turn back on at day end
+
+A block that is switched off and left off turns back on at the next day end
+(the unlock waits' day end, set per weekday). There is one main switch
+(Reducers > Advanced > Unlock waits) and a choice per block in its editor:
+main setting, always or never. By default a block's own choice wins; a
+setting lets the main switch decide for every block instead.
+
+How it works:
+- Rules live in ReenableBlocksRules (no Android code, unit tested). The
+  blocker's heartbeat and the job that ends timed breaks both run the check.
+- Settings.reenableOffSince notes since when each switched off block waits,
+  so a check that runs late only turns on blocks that were already off when
+  the day end passed. It stays on this phone: not synced, not in backups.
+- A timed break keeps its own end time. "Until you turn it back on" ends at
+  day end like a plain switch off.
+- A waiting change to the app groups holds a copy of every group, so a block
+  is turned on in that copy too and is not switched off again when it applies.
+
+Settings change delay:
+- New gated field REENABLE_BLOCKS for the main switch and which setting wins.
+- A block that waits to turn back on still holds: while it is off it can be
+  turned on or made stricter at once, but emptying, loosening or deleting it
+  waits, like for a block that is on.
+- Giving up turning back on (a block's choice, the main switch, or who wins)
+  waits whenever a block would stop turning back on. It is checked against a
+  waiting change on the other side too, so two changes can't be combined to
+  skip the delay.
+
+Stored data: reenableAtDayEnd per app group, reenableBlocksAtDayEnd and
+reenableMainSwitchWins in UnlockGapConfig, reenableOffSince in Settings, all
+with defaults, so older settings and backups load with the feature off.
+---
+ .../iecal/curbox/data/models/AppBlocker.kt    |   2 +
+ .../curbox/data/models/ReenableBlocks.kt      |  25 ++
+ .../neth/iecal/curbox/data/models/Settings.kt |   8 +-
+ .../data/models/SettingsChangeDelayConfig.kt  |   4 +-
+ .../curbox/data/models/UnlockGapConfig.kt     |  10 +-
+ .../reducers/advanced/UnlockGapFragment.kt    |  29 ++
+ .../appBlocker/AppBlockerGroupsFragment.kt    |  18 +-
+ .../appBlocker/AppBlockerSettingViewModel.kt  |  12 +
+ .../appBlocker/CreateAppGroupFragment.kt      |   9 +-
+ .../blockertools/appBlocker/ReenableRow.kt    |  82 +++++
+ .../curbox/ui/views/UnlockWaitWaitingText.kt  |  27 ++
+ .../curbox/ui/views/WaitingChangeText.kt      |   8 +-
+ .../java/neth/iecal/curbox/utils/DataStore.kt |  94 ++++-
+ .../iecal/curbox/utils/ReenableBlocksRules.kt | 132 +++++++
+ .../curbox/utils/RestrictionComparator.kt     |  41 ++-
+ .../iecal/curbox/utils/SettingsBackupCodec.kt |   1 +
+ .../curbox/utils/SettingsChangeDelayUtils.kt  |   1 +
+ .../iecal/curbox/utils/UnlockGapFields.kt     |  14 +-
+ .../neth/iecal/curbox/utils/WaitingChange.kt  |   1 +
+ .../res/layout/fragment_create_app_group.xml  |  13 +
+ .../main/res/layout/fragment_unlock_gap.xml   | 107 ++++++
+ app/src/main/res/values/strings.xml           |  23 +-
+ .../curbox/utils/ReenableBlocksRulesTest.kt   | 339 ++++++++++++++++++
+ 23 files changed, 977 insertions(+), 23 deletions(-)
+ create mode 100644 app/src/main/java/neth/iecal/curbox/data/models/ReenableBlocks.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/ReenableRow.kt
+ create mode 100644 app/src/main/java/neth/iecal/curbox/utils/ReenableBlocksRules.kt
+ create mode 100644 app/src/test/java/neth/iecal/curbox/utils/ReenableBlocksRulesTest.kt
+
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt b/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt
+index 46256c5..5f452b1 100644
+--- a/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt
++++ b/app/src/main/java/neth/iecal/curbox/data/models/AppBlocker.kt
+@@ -19,6 +19,8 @@ data class AppGroup(
+     // Advanced after every check, so an auto-added app the user removes stays removed.
+     val autoAddCheckedUntilMs: Long = 0L,
+     val quickBrowser: QuickBrowserConfig = QuickBrowserConfig(),
++    /** The group's own answer to "turn back on at day end", as a [ReenableChoice] name. */
++    val reenableAtDayEnd: String = ReenableChoice.MAIN_SETTING.name,
+     // Kept only so settings written by older versions can be migrated.
+     @Deprecated("Use config")
+     val blockingType: AppBlockingType = AppBlockingType.Usage, // "USAGE" or "TIME"
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/ReenableBlocks.kt b/app/src/main/java/neth/iecal/curbox/data/models/ReenableBlocks.kt
+new file mode 100644
+index 0000000..15da15b
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/data/models/ReenableBlocks.kt
+@@ -0,0 +1,25 @@
++package neth.iecal.curbox.data.models
++
++/**
++ * A block's own answer to "turn back on at day end after I switch it off". Stored by name in
++ * [AppGroup.reenableAtDayEnd]; a name this version doesn't know reads as [MAIN_SETTING].
++ */
++enum class ReenableChoice {
++    /** Do what the main switch says (Reducers > Advanced > Unlock waits). */
++    MAIN_SETTING,
++    ALWAYS,
++    NEVER;
++
++    companion object {
++        fun of(name: String?): ReenableChoice = values().firstOrNull { it.name == name } ?: MAIN_SETTING
++    }
++}
++
++/**
++ * The "turn blocks back on" part of [UnlockGapConfig], gated on its own as
++ * [GatedSettingsField.REENABLE_BLOCKS].
++ */
++data class ReenableBlocksPrefs(
++    val reenableBlocksAtDayEnd: Boolean = false,
++    val reenableMainSwitchWins: Boolean = false
++)
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/Settings.kt b/app/src/main/java/neth/iecal/curbox/data/models/Settings.kt
+index 5619e4d..fb230fe 100644
+--- a/app/src/main/java/neth/iecal/curbox/data/models/Settings.kt
++++ b/app/src/main/java/neth/iecal/curbox/data/models/Settings.kt
+@@ -53,5 +53,11 @@ data class Settings(
+     /** Measures the settings change delay. */
+     val waitClock: WaitClock = WaitClock(),
+     /** Shared settings for the unlock waits of app groups: day ends, emergency unlock, overlaps. */
+-    val unlockGapConfig: UnlockGapConfig = UnlockGapConfig()
++    val unlockGapConfig: UnlockGapConfig = UnlockGapConfig(),
++    /**
++     * Since when each switched off block has been waiting to turn back on at day end, by group
++     * id. Kept by [neth.iecal.curbox.utils.ReenableBlocksRules], on this phone only, and never
++     * part of a waiting change.
++     */
++    val reenableOffSince: Map<String, Long> = emptyMap()
+ )
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/SettingsChangeDelayConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/SettingsChangeDelayConfig.kt
+index 4c46140..ad1f56e 100644
+--- a/app/src/main/java/neth/iecal/curbox/data/models/SettingsChangeDelayConfig.kt
++++ b/app/src/main/java/neth/iecal/curbox/data/models/SettingsChangeDelayConfig.kt
+@@ -23,7 +23,9 @@ enum class GatedSettingsField {
+     /** Unlock wait day ends only. Early builds of Curbox 7 stored the whole [UnlockGapConfig] here. */
+     UNLOCK_GAP,
+     EMERGENCY_UNLOCK,
+-    UNLOCK_OVERLAP
++    UNLOCK_OVERLAP,
++    /** The main "turn blocks back on at day end" switch and which setting wins. */
++    REENABLE_BLOCKS
+ }
+ 
+ /**
+diff --git a/app/src/main/java/neth/iecal/curbox/data/models/UnlockGapConfig.kt b/app/src/main/java/neth/iecal/curbox/data/models/UnlockGapConfig.kt
+index e6ba8ee..1f50a26 100644
+--- a/app/src/main/java/neth/iecal/curbox/data/models/UnlockGapConfig.kt
++++ b/app/src/main/java/neth/iecal/curbox/data/models/UnlockGapConfig.kt
+@@ -27,10 +27,18 @@ data class UnlockGapConfig(
+     val harderWaitOnOverlap: Boolean = true,
+ 
+     /** How two overlapping groups with unlock waits add up, as a [UnlockOverlapMode] name. */
+-    val overlapWaitMode: String = UnlockOverlapMode.LONGEST.name
++    val overlapWaitMode: String = UnlockOverlapMode.LONGEST.name,
++
++    /** "Turn blocks back on at day end": the main switch for blocks that are switched off. */
++    val reenableBlocksAtDayEnd: Boolean = false,
++
++    /** The main switch decides for every block, whatever a block's own setting says. */
++    val reenableMainSwitchWins: Boolean = false
+ ) {
+     fun emergencyUnlockPrefs() = EmergencyUnlockPrefs(emergencyPasswordHash, emergencyUnlocksPerDay)
+ 
++    fun reenablePrefs() = ReenableBlocksPrefs(reenableBlocksAtDayEnd, reenableMainSwitchWins)
++
+     fun overlapPrefs() = UnlockGapOverlapPrefs(harderWaitOnOverlap, overlapWaitMode)
+ 
+     fun overlapMode(): UnlockOverlapMode = UnlockOverlapMode.of(overlapWaitMode)
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/UnlockGapFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/UnlockGapFragment.kt
+index a71b306..8cf671e 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/UnlockGapFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/UnlockGapFragment.kt
+@@ -23,6 +23,7 @@ import neth.iecal.curbox.R
+ import neth.iecal.curbox.data.models.EmergencyPassword
+ import neth.iecal.curbox.data.models.EmergencyUnlockPrefs
+ import neth.iecal.curbox.data.models.GatedSettingsField
++import neth.iecal.curbox.data.models.ReenableBlocksPrefs
+ import neth.iecal.curbox.data.models.UnlockGapConfig
+ import neth.iecal.curbox.data.models.UnlockGapOverlapPrefs
+ import neth.iecal.curbox.data.models.UnlockOverlapMode
+@@ -67,6 +68,18 @@ class UnlockGapFragment : Fragment() {
+         binding.waitingDayEnds.bindTo(viewLifecycleOwner, GatedSettingsField.UNLOCK_GAP)
+         binding.waitingOverlap.bindTo(viewLifecycleOwner, GatedSettingsField.UNLOCK_OVERLAP)
+         binding.waitingEmergency.bindTo(viewLifecycleOwner, GatedSettingsField.EMERGENCY_UNLOCK)
++        binding.waitingReenable.bindTo(viewLifecycleOwner, GatedSettingsField.REENABLE_BLOCKS)
++
++        binding.switchReenableBlocks.setOnCheckedChangeListener { _, isChecked ->
++            if (isRendering) return@setOnCheckedChangeListener
++            requestReenableUpdate { it.copy(reenableBlocksAtDayEnd = isChecked) }
++        }
++        binding.radioReenableWins.setOnCheckedChangeListener { _, checkedId ->
++            if (isRendering) return@setOnCheckedChangeListener
++            val mainSwitchWins = checkedId == R.id.radio_reenable_main_wins
++            renderReenableDescription(mainSwitchWins)
++            requestReenableUpdate { it.copy(reenableMainSwitchWins = mainSwitchWins) }
++        }
+ 
+         binding.switchHarderWait.setOnCheckedChangeListener { _, isChecked ->
+             if (isRendering) return@setOnCheckedChangeListener
+@@ -148,11 +161,21 @@ class UnlockGapFragment : Fragment() {
+         viewLifecycleOwner.lifecycleScope.launch { dataStore.updateUnlockOverlap(transform) }
+     }
+ 
++    private fun requestReenableUpdate(transform: (ReenableBlocksPrefs) -> ReenableBlocksPrefs) {
++        viewLifecycleOwner.lifecycleScope.launch { dataStore.updateReenableBlocks(transform) }
++    }
++
+     private fun render() {
+         val binding = _binding ?: return
+         isRendering = true
+         renderDayEnds()
+ 
++        binding.switchReenableBlocks.isChecked = config.reenableBlocksAtDayEnd
++        binding.radioReenableWins.check(
++            if (config.reenableMainSwitchWins) R.id.radio_reenable_main_wins else R.id.radio_reenable_block_wins
++        )
++        renderReenableDescription(config.reenableMainSwitchWins)
++
+         binding.radioDetailsPlace.check(
+             if (cardConfig.detailsOnCard) R.id.radio_details_on_card else R.id.radio_details_in_more
+         )
+@@ -186,6 +209,12 @@ class UnlockGapFragment : Fragment() {
+         isRendering = false
+     }
+ 
++    private fun renderReenableDescription(mainSwitchWins: Boolean) {
++        binding.textReenableWinsDesc.setText(
++            if (mainSwitchWins) R.string.reenable_blocks_wins_main_desc else R.string.reenable_blocks_wins_block_desc
++        )
++    }
++
+     private fun renderOverlapDescription(mode: UnlockOverlapMode) {
+         binding.textOverlapModeDesc.setText(
+             when (mode) {
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt
+index 7626460..e51324b 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerGroupsFragment.kt
+@@ -116,6 +116,14 @@ class AppBlockerGroupsFragment : Fragment() {
+                 }
+             }
+         }
++        // A row shows when its block turns back on, which the main switch can change by itself
++        viewLifecycleOwner.lifecycleScope.launch {
++            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
++                viewModel.turnBackOnTimes.collectLatest {
++                    adapter.notifyItemRangeChanged(0, adapter.itemCount)
++                }
++            }
++        }
+     }
+ 
+     inner class AppGroupAdapter :
+@@ -145,7 +153,15 @@ class AppBlockerGroupsFragment : Fragment() {
+             holder.tvRemaining.visibility = View.GONE
+             holder.tvRemaining.tag = group.id
+             val temporaryRemaining = group.temporarilyDisabledUntilMs - System.currentTimeMillis()
+-            if (group.temporarilyDisabledUntilMs == TemporaryDisableDialog.UNTIL_MANUALLY_ENABLED) {
++            val turnsBackOnAt = viewModel.turnBackOnTimes.value[group.id]
++            if (turnsBackOnAt != null) {
++                // Switched off, and set to turn back on at day end
++                holder.tvRemaining.text = getString(
++                    R.string.reenable_blocks_list_status,
++                    android.text.format.DateFormat.getTimeFormat(requireContext()).format(java.util.Date(turnsBackOnAt))
++                )
++                holder.tvRemaining.visibility = View.VISIBLE
++            } else if (group.temporarilyDisabledUntilMs == TemporaryDisableDialog.UNTIL_MANUALLY_ENABLED) {
+                 holder.tvRemaining.text =
+                     getString(R.string.temporary_disable_until_manually_enabled)
+                 holder.tvRemaining.visibility = View.VISIBLE
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerSettingViewModel.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerSettingViewModel.kt
+index 27f9e1f..0409f8c 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerSettingViewModel.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/AppBlockerSettingViewModel.kt
+@@ -90,10 +90,17 @@ class AppBlockerSettingViewModel(application: Application) : AndroidViewModel(ap
+     val listedGroups: StateFlow<List<ListedGroup<AppGroup>>> = _listedGroups
+     private val _temporaryDisableAvailable = MutableStateFlow(true)
+     val temporaryDisableAvailable: StateFlow<Boolean> = _temporaryDisableAvailable
++    /** When each switched off block turns back on at day end, by group id. */
++    private val _turnBackOnTimes = MutableStateFlow<Map<String, Long>>(emptyMap())
++    val turnBackOnTimes: StateFlow<Map<String, Long>> = _turnBackOnTimes
+     init {
+         viewModelScope.launch {
+             dataStoreManager.liveAndRequested.collectLatest { settings ->
+                 _groups.value = settings.requested.blockedAppGroups
++                // Set before the list, so its rows bind with the right times
++                _turnBackOnTimes.value = neth.iecal.curbox.utils.ReenableBlocksRules.turnBackOnTimes(
++                    settings.live, System.currentTimeMillis()
++                )
+                 _listedGroups.value = settings.appGroups()
+             }
+         }
+@@ -115,6 +122,11 @@ class AppBlockerSettingViewModel(application: Application) : AndroidViewModel(ap
+         .map { it.keywordBlockerConfig.isActive && it.keywordBlockerConfig.blockAllExceptSupported }
+         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+ 
++    /** The main "turn blocks back on at day end" switch and which setting wins, as they work now. */
++    val reenablePrefs: StateFlow<neth.iecal.curbox.data.models.ReenableBlocksPrefs> = dataStoreManager.settings
++        .map { it.unlockGapConfig.reenablePrefs() }
++        .stateIn(viewModelScope, SharingStarted.Eagerly, neth.iecal.curbox.data.models.ReenableBlocksPrefs())
++
+     fun setBlockUnsupportedBrowsers(enabled: Boolean) = viewModelScope.launch {
+         dataStoreManager.updateKeywordBlockerConfig {
+             it.copy(isActive = it.isActive || enabled, blockAllExceptSupported = enabled)
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
+index 181b460..e8c76e9 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/CreateAppGroupFragment.kt
+@@ -45,6 +45,7 @@ class CreateAppGroupFragment : Fragment() {
+     private val disableWarningGate = DisableWarningGate(this)
+     private val linkedBlocks = AppGroupLinkedBlocks(this)
+     private val quickBrowserRow = QuickBrowserRow(this)
++    private val reenableRow = ReenableRow(this)
+ 
+     private val selectAppsLauncher = registerForActivityResult(
+         ActivityResultContracts.StartActivityForResult()
+@@ -94,6 +95,7 @@ class CreateAppGroupFragment : Fragment() {
+                         selectedApps = ArrayList(group.selectedPackages)
+                         autoAddNewApps = group.autoAddNewApps
+                         quickBrowserRow.config = group.quickBrowser
++                        reenableRow.choice = group.reenableAtDayEnd
+                         updateSelectAppsButton()
+                         viewModel.selectedKeywords = group.selectedKeywords.toCollection(LinkedHashSet())
+                         viewModel.websiteLists = group.websiteLists.toMutableList()
+@@ -128,6 +130,10 @@ class CreateAppGroupFragment : Fragment() {
+ 
+         binding.btnSelectApps.setOnClickListener { openAppSelector() }
+         quickBrowserRow.bind(binding.btnQuickBrowser)
++        reenableRow.bind(binding.btnReenable)
++        viewLifecycleOwner.lifecycleScope.launch {
++            viewModel.reenablePrefs.collectLatest { reenableRow.prefs = it }
++        }
+         binding.btnSelectWebsites.setOnClickListener { openWebsitesEditor() }
+         updateWebsitesButton()
+ 
+@@ -205,7 +211,8 @@ class CreateAppGroupFragment : Fragment() {
+             autoAddCheckedUntilMs =
+                 if (autoAddNewApps && targetExistingGroup?.autoAddNewApps == true) targetExistingGroup.autoAddCheckedUntilMs
+                 else System.currentTimeMillis(),
+-            quickBrowser = quickBrowserRow.config
++            quickBrowser = quickBrowserRow.config,
++            reenableAtDayEnd = reenableRow.choice
+         )
+ 
+         val newGroup = linkedBlocks.applyTo(editedGroup, targetExistingGroup)
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/ReenableRow.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/ReenableRow.kt
+new file mode 100644
+index 0000000..555a718
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/blockertools/appBlocker/ReenableRow.kt
+@@ -0,0 +1,82 @@
++package neth.iecal.curbox.ui.fragments.main.reducers.blockertools.appBlocker
++
++import android.content.Context
++import androidx.fragment.app.Fragment
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.LifecycleEventObserver
++import com.google.android.material.button.MaterialButton
++import com.google.android.material.dialog.MaterialAlertDialogBuilder
++import neth.iecal.curbox.R
++import neth.iecal.curbox.data.models.ReenableBlocksPrefs
++import neth.iecal.curbox.data.models.ReenableChoice
++import neth.iecal.curbox.ui.views.reenableChoiceName
++
++/**
++ * The "Turn back on at day end" row of the app group editor and its dialog: the block's own
++ * choice next to the main switch (Reducers > Advanced > Unlock waits).
++ */
++class ReenableRow(private val fragment: Fragment) {
++
++    /** The group's choice as edited so far, as a [ReenableChoice] name. Saved with the group. */
++    var choice: String = ReenableChoice.MAIN_SETTING.name
++        set(value) {
++            field = value
++            refresh()
++        }
++
++    /** The main switch and which setting wins, as they work right now. */
++    var prefs = ReenableBlocksPrefs()
++        set(value) {
++            field = value
++            refresh()
++        }
++
++    private var row: MaterialButton? = null
++
++    fun bind(row: MaterialButton) {
++        this.row = row
++        row.setOnClickListener { showDialog() }
++        fragment.viewLifecycleOwner.lifecycle.addObserver(LifecycleEventObserver { _, event ->
++            if (event == Lifecycle.Event.ON_DESTROY) this.row = null
++        })
++        refresh()
++    }
++
++    private fun refresh() {
++        val row = row ?: return
++        val context = row.context
++        row.text = if (prefs.reenableMainSwitchWins) {
++            // The block's own choice is kept, but it is not what decides right now
++            context.getString(
++                if (prefs.reenableBlocksAtDayEnd) R.string.reenable_blocks_row_main_wins_on
++                else R.string.reenable_blocks_row_main_wins_off
++            )
++        } else {
++            context.getString(R.string.reenable_blocks_row, choiceLabel(context, ReenableChoice.of(choice)))
++        }
++    }
++
++    private fun choiceLabel(context: Context, option: ReenableChoice): String =
++        if (option == ReenableChoice.MAIN_SETTING) {
++            context.getString(
++                if (prefs.reenableBlocksAtDayEnd) R.string.reenable_blocks_choice_main_on
++                else R.string.reenable_blocks_choice_main_off
++            )
++        } else {
++            context.reenableChoiceName(option.name)
++        }
++
++    private fun showDialog() {
++        val context = fragment.requireContext()
++        val choices = ReenableChoice.values()
++        val labels = choices.map { choiceLabel(context, it) }.toTypedArray()
++        MaterialAlertDialogBuilder(context)
++            .setTitle(R.string.reenable_blocks_row_title)
++            .setSingleChoiceItems(labels, choices.indexOf(ReenableChoice.of(choice))) { dialog, which ->
++                choice = choices[which].name
++                dialog.dismiss()
++            }
++            .setNegativeButton(R.string.cancel, null)
++            .show()
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/views/UnlockWaitWaitingText.kt b/app/src/main/java/neth/iecal/curbox/ui/views/UnlockWaitWaitingText.kt
+index 03596da..b6f9c27 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/views/UnlockWaitWaitingText.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/views/UnlockWaitWaitingText.kt
+@@ -6,6 +6,7 @@ import androidx.annotation.StringRes
+ import neth.iecal.curbox.R
+ import neth.iecal.curbox.data.models.AppBlockerWarningScreenConfig
+ import neth.iecal.curbox.data.models.GatedSettingsField
++import neth.iecal.curbox.data.models.ReenableChoice
+ import neth.iecal.curbox.data.models.UnlockGapConfig
+ import neth.iecal.curbox.data.models.UnlockOverlapMode
+ import neth.iecal.curbox.data.models.UnlockWaitPlan
+@@ -90,6 +91,18 @@ fun Context.unlockGapWaitingLines(
+                 )?.let { add(it) }
+             }
+         }
++        GatedSettingsField.REENABLE_BLOCKS -> {
++            valueLine(
++                R.string.reenable_blocks_switch,
++                onOff(before.reenableBlocksAtDayEnd),
++                onOff(after.reenableBlocksAtDayEnd)
++            )?.let { add(it) }
++            valueLine(
++                R.string.reenable_blocks_wins_title,
++                reenableWinnerName(before.reenableMainSwitchWins),
++                reenableWinnerName(after.reenableMainSwitchWins)
++            )?.let { add(it) }
++        }
+         else -> Unit
+     }
+ }
+@@ -102,6 +115,20 @@ fun Context.overlapModeName(mode: UnlockOverlapMode): String = getString(
+     }
+ )
+ 
++/** Which setting decides whether a block turns back on at day end. */
++fun Context.reenableWinnerName(mainSwitchWins: Boolean): String = getString(
++    if (mainSwitchWins) R.string.reenable_blocks_wins_main else R.string.reenable_blocks_wins_block
++)
++
++/** A block's own choice for turning back on at day end, from its stored name. */
++fun Context.reenableChoiceName(choice: String?): String = getString(
++    when (ReenableChoice.of(choice)) {
++        ReenableChoice.MAIN_SETTING -> R.string.reenable_blocks_choice_main
++        ReenableChoice.ALWAYS -> R.string.reenable_blocks_choice_always
++        ReenableChoice.NEVER -> R.string.reenable_blocks_choice_never
++    }
++)
++
+ private fun Context.onOff(isOn: Boolean) = getString(if (isOn) R.string.waiting_on else R.string.waiting_off)
+ 
+ private fun minutes(value: Int): String = UnlockWaitPlan.formatWait(value.toLong() * 60L)
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/views/WaitingChangeText.kt b/app/src/main/java/neth/iecal/curbox/ui/views/WaitingChangeText.kt
+index 4fa8b2a..4e85836 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/views/WaitingChangeText.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/views/WaitingChangeText.kt
+@@ -83,7 +83,8 @@ class WaitingChangeText(private val context: Context) {
+             }
+             GatedSettingsField.UNLOCK_GAP,
+             GatedSettingsField.EMERGENCY_UNLOCK,
+-            GatedSettingsField.UNLOCK_OVERLAP ->
++            GatedSettingsField.UNLOCK_OVERLAP,
++            GatedSettingsField.REENABLE_BLOCKS ->
+                 context.unlockGapWaitingLines(field, before.unlockGapConfig, after.unlockGapConfig)
+             GatedSettingsField.APP_GROUPS,
+             GatedSettingsField.AUTO_DND_GROUPS,
+@@ -111,6 +112,11 @@ class WaitingChangeText(private val context: Context) {
+         addNames(R.string.waiting_websites_added, after.selectedKeywords - before.selectedKeywords.toSet())
+         addWebsiteLists(before.websiteLists, after.websiteLists)
+         addToggle(R.string.waiting_auto_add, before.autoAddNewApps, after.autoAddNewApps)
++        addValue(
++            R.string.reenable_blocks_row_title,
++            context.reenableChoiceName(before.reenableAtDayEnd),
++            context.reenableChoiceName(after.reenableAtDayEnd)
++        )
+         addAll(context.linkedBlocksWaitingLines(before, after, ::appLabel))
+         addAll(QuickBrowserText.waitingLines(context, before.quickBrowser, after.quickBrowser))
+         val oldConfig = before.config
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt b/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
+index 4a683ac..07652d0 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/DataStore.kt
+@@ -409,6 +409,8 @@ class DataStoreManager(private val context: Context) {
+                     temporarilyDisabledUntilMs = current.reelBlockerConfig.temporarilyDisabledUntilMs
+                 ),
+                 sipStretchBreakEndsAtMs = current.sipStretchBreakEndsAtMs,
++                // Since when this phone's switched off blocks wait for their day end
++                reenableOffSince = current.reenableOffSince,
+                 // Imported usage lives in this device's database, so another device's flag means nothing here.
+                 wellbeingUsageImported = current.wellbeingUsageImported,
+                 missedUsageGaps = current.missedUsageGaps,
+@@ -486,6 +488,8 @@ class DataStoreManager(private val context: Context) {
+             updated
+         }
+         schedulePendingChanges()
++        // A block the other device switched off may wait for its day end from now on
++        restoreDueTemporaryAppGroups()
+     }
+ 
+     suspend fun updateAutoDndGroups(newGroups: List<neth.iecal.curbox.data.models.AutoDndGroup>) {
+@@ -775,6 +779,12 @@ class DataStoreManager(private val context: Context) {
+         updateGated(GatedSettingsField.UNLOCK_OVERLAP) { transform(it.unlockGapConfig.overlapPrefs()) }
+     }
+ 
++    suspend fun updateReenableBlocks(
++        transform: (neth.iecal.curbox.data.models.ReenableBlocksPrefs) -> neth.iecal.curbox.data.models.ReenableBlocksPrefs
++    ) {
++        updateGated(GatedSettingsField.REENABLE_BLOCKS) { transform(it.unlockGapConfig.reenablePrefs()) }
++    }
++
+     suspend fun updateUiHiderConfig(transform: (neth.iecal.curbox.data.models.UiHiderConfig) -> neth.iecal.curbox.data.models.UiHiderConfig) {
+         updateGated(GatedSettingsField.UI_HIDER) { transform(it.uiHiderConfig.normalized()) }
+     }
+@@ -822,6 +832,8 @@ class DataStoreManager(private val context: Context) {
+         }
+         if (changed) {
+             neth.iecal.curbox.services.TemporaryGroupDisableJob.schedule(context, nextDeadline)
++            // "Until you turn it back on" may wait for its day end from now on
++            restoreDueTemporaryAppGroups()
+         }
+         return changed
+     }
+@@ -856,7 +868,8 @@ class DataStoreManager(private val context: Context) {
+         var nextDeadline: Long? = null
+         var changed = false
+         settingsDataStore.updateData { current ->
+-            val updated = current.restoreExpiredTemporaryDisables(System.currentTimeMillis())
++            val now = System.currentTimeMillis()
++            val updated = turnBlocksBackOn(current.restoreExpiredTemporaryDisables(now), now)
+             changed = updated != current
+             nextDeadline = earliestTemporaryDisable(updated)
+             updated
+@@ -866,6 +879,41 @@ class DataStoreManager(private val context: Context) {
+         }
+     }
+ 
++    /**
++     * Turns blocks that were left off back on once their day end has passed, and notes since
++     * when the other switched off blocks wait for theirs (see [ReenableBlocksRules]). Skips the
++     * settings change delay on purpose: it only turns blocks on, which is stricter. A waiting
++     * change to the app groups holds a copy of every group, so a block is turned on in that
++     * copy too; otherwise the copy would switch it off again when it applies.
++     */
++    private fun turnBlocksBackOn(settings: Settings, nowMs: Long): Settings {
++        val pass = ReenableBlocksRules.atDayEnd(settings, nowMs)
++        if (pass.turnedOn.isEmpty()) return pass.settings
++        val delayConfig = pass.settings.settingsChangeDelayConfig2
++        val pendingChanges = delayConfig.pendingChanges.map { change ->
++            if (change.field != GatedSettingsField.APP_GROUPS.name) return@map change
++            val pendingGroups = runCatching {
++                gson.fromJson<List<AppGroup>>(change.newValueJson, object : TypeToken<List<AppGroup>>() {}.type)
++            }.getOrNull() ?: return@map change
++            var turnedAnyOn = false
++            val groups = pendingGroups.map { group ->
++                if (group.id in pass.turnedOn && !group.isActive && group.temporarilyDisabledUntilMs <= 0L) {
++                    turnedAnyOn = true
++                    group.copy(isActive = true, temporarilyDisabledUntilMs = 0L)
++                } else {
++                    group
++                }
++            }
++            if (turnedAnyOn) change.copy(newValueJson = gson.toJson(groups)) else change
++        }
++        return pass.settings.copy(settingsChangeDelayConfig2 = delayConfig.copy(pendingChanges = pendingChanges))
++    }
++
++    /** Sets the job that ends timed breaks and turns blocks back on at day end to its next time. */
++    private suspend fun scheduleTemporaryRestores() {
++        TemporaryGroupDisableJob.schedule(context, earliestTemporaryDisable(settingsDataStore.data.first()))
++    }
++
+     private fun temporaryDisableDeadline(durationMinutes: Long): Long =
+         if (durationMinutes == TemporaryDisableDialog.UNTIL_MANUALLY_ENABLED) {
+             TemporaryDisableDialog.UNTIL_MANUALLY_ENABLED
+@@ -884,7 +932,9 @@ class DataStoreManager(private val context: Context) {
+             add(settings.reelBlockerConfig.temporarilyDisabledUntilMs)
+         }
+         val now = System.currentTimeMillis()
+-        return deadlines.filter { it > now }.minOrNull()
++        // A block that waits for its day end is due then, like a timed break that runs out
++        val dayEnd = ReenableBlocksRules.nextTurnOnAt(settings, now)
++        return (deadlines + listOfNotNull(dayEnd)).filter { it > now }.minOrNull()
+     }
+ 
+     suspend fun cancelPendingSettingsChange(fieldName: String, expectedAppliesAtMs: Long? = null) {
+@@ -909,15 +959,20 @@ class DataStoreManager(private val context: Context) {
+             current.settingsChangeDelayConfig2.pendingChanges.forEach { change ->
+                 applyPendingValue(settings, change)?.let { settings = it }
+             }
+-            settings.restoreExpiredTemporaryDisables(System.currentTimeMillis()).copy(
+-                settingsChangeDelayConfig2 = settings.settingsChangeDelayConfig2.copy(
+-                    isEnabled = false,
+-                    requireTamperProtectionOff = false,
+-                    pendingChanges = emptyList()
+-                )
++            val now = System.currentTimeMillis()
++            turnBlocksBackOn(
++                settings.restoreExpiredTemporaryDisables(now).copy(
++                    settingsChangeDelayConfig2 = settings.settingsChangeDelayConfig2.copy(
++                        isEnabled = false,
++                        requireTamperProtectionOff = false,
++                        pendingChanges = emptyList()
++                    )
++                ),
++                now
+             )
+         }
+         schedulePendingChanges()
++        scheduleTemporaryRestores()
+     }
+ 
+     /**
+@@ -943,12 +998,18 @@ class DataStoreManager(private val context: Context) {
+                 due.forEach { change ->
+                     applyPendingValue(settings, change)?.let { settings = it }
+                 }
+-                settings.restoreExpiredTemporaryDisables(System.currentTimeMillis()).copy(
+-                    settingsChangeDelayConfig2 = settings.settingsChangeDelayConfig2.copy(pendingChanges = waiting)
++                // A block that a due change switches off starts waiting for its day end here
++                val wallNow = System.currentTimeMillis()
++                turnBlocksBackOn(
++                    settings.restoreExpiredTemporaryDisables(wallNow).copy(
++                        settingsChangeDelayConfig2 = settings.settingsChangeDelayConfig2.copy(pendingChanges = waiting)
++                    ),
++                    wallNow
+                 )
+             }
+         }
+         schedulePendingChanges()
++        if (appliedAny) scheduleTemporaryRestores()
+         return appliedAny
+     }
+ 
+@@ -1025,6 +1086,13 @@ class DataStoreManager(private val context: Context) {
+             }
+         }
+         schedulePendingChanges()
++        // A block that was just switched off starts waiting for its day end right away, and a
++        // changed day end or main switch moves the time the blocks turn back on.
++        if (field == GatedSettingsField.APP_GROUPS || field == GatedSettingsField.REENABLE_BLOCKS ||
++            field == GatedSettingsField.UNLOCK_GAP
++        ) {
++            restoreDueTemporaryAppGroups()
++        }
+         // An edit that keeps the timer makes nothing new wait, so there is nothing to announce.
+         waitMs?.takeIf { !keptTimer }?.let { notifyChangeDeferred(it, restartedTimer, lockGated) }
+     }
+@@ -1118,7 +1186,8 @@ class DataStoreManager(private val context: Context) {
+                 )
+                 GatedSettingsField.UNLOCK_GAP,
+                 GatedSettingsField.EMERGENCY_UNLOCK,
+-                GatedSettingsField.UNLOCK_OVERLAP -> UnlockGapFields.withValue(settings, field, valueJson, gson)
++                GatedSettingsField.UNLOCK_OVERLAP,
++                GatedSettingsField.REENABLE_BLOCKS -> UnlockGapFields.withValue(settings, field, valueJson, gson)
+                 GatedSettingsField.CHANGE_DELAY -> {
+                     val prefs = gson.fromJson(valueJson, SettingsChangeDelayPrefs::class.java)
+                     settings.copy(settingsChangeDelayConfig2 = settings.settingsChangeDelayConfig2.copy(
+@@ -1149,7 +1218,8 @@ class DataStoreManager(private val context: Context) {
+                 GatedSettingsField.WEBSITE_USAGE_TRACKING -> settings.isWebsiteUsageTrackingEnabled
+                 GatedSettingsField.UNLOCK_GAP,
+                 GatedSettingsField.EMERGENCY_UNLOCK,
+-                GatedSettingsField.UNLOCK_OVERLAP -> UnlockGapFields.valueOf(settings, field)
++                GatedSettingsField.UNLOCK_OVERLAP,
++                GatedSettingsField.REENABLE_BLOCKS -> UnlockGapFields.valueOf(settings, field)
+                 GatedSettingsField.CHANGE_DELAY -> SettingsChangeDelayPrefs(
+                     isEnabled = settings.settingsChangeDelayConfig2.isEnabled,
+                     delayMinutes = settings.settingsChangeDelayConfig2.delayMinutes.coerceIn(
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/ReenableBlocksRules.kt b/app/src/main/java/neth/iecal/curbox/utils/ReenableBlocksRules.kt
+new file mode 100644
+index 0000000..35c964c
+--- /dev/null
++++ b/app/src/main/java/neth/iecal/curbox/utils/ReenableBlocksRules.kt
+@@ -0,0 +1,132 @@
++package neth.iecal.curbox.utils
++
++import neth.iecal.curbox.data.models.AppGroup
++import neth.iecal.curbox.data.models.ReenableBlocksPrefs
++import neth.iecal.curbox.data.models.ReenableChoice
++import neth.iecal.curbox.data.models.Settings
++import neth.iecal.curbox.data.models.UnlockGapConfig
++import neth.iecal.curbox.data.models.UnlockGapSchedule
++
++/**
++ * "Turn blocks back on at day end": a block that was switched off and left off turns back on at
++ * the next day end (the unlock waits' day end, set per weekday). Each block has its own choice
++ * and there is one main switch; by default a block's own choice wins, and a setting can let the
++ * main switch decide for every block instead.
++ *
++ * No Android code here, so the rules can be unit tested.
++ */
++object ReenableBlocksRules {
++
++    /** Whether a block with [choice] turns back on at day end under [prefs]. */
++    fun turnsBackOn(choice: String?, prefs: ReenableBlocksPrefs): Boolean {
++        val own = ReenableChoice.of(choice)
++        return if (prefs.reenableMainSwitchWins || own == ReenableChoice.MAIN_SETTING) {
++            prefs.reenableBlocksAtDayEnd
++        } else {
++            own == ReenableChoice.ALWAYS
++        }
++    }
++
++    fun turnsBackOn(group: AppGroup, config: UnlockGapConfig): Boolean =
++        turnsBackOn(group.reenableAtDayEnd, config.reenablePrefs())
++
++    /**
++     * Whether [group] is off and will be turned back on at day end. A timed break keeps its own
++     * end time, so it does not count; "until you turn it back on" does.
++     */
++    fun waitsForDayEnd(group: AppGroup, config: UnlockGapConfig): Boolean =
++        !group.isActive && group.temporarilyDisabledUntilMs <= 0L && turnsBackOn(group, config)
++
++    /** [settings] after a check at [nowMs], and the ids of the blocks it turned back on. */
++    data class Pass(val settings: Settings, val turnedOn: Set<String>)
++
++    /**
++     * Turns on every block that was already off when a day end passed, and notes since when the
++     * other switched off blocks have been waiting. A block switched off after the last day end
++     * stays off until the next one, even when this check runs late. Returns [settings] itself
++     * when nothing changes.
++     */
++    fun atDayEnd(settings: Settings, nowMs: Long): Pass {
++        val config = settings.unlockGapConfig
++        val waitingSince = LinkedHashMap<String, Long>()
++        val turnedOn = LinkedHashSet<String>()
++        val groups = settings.blockedAppGroups.map { group ->
++            if (!waitsForDayEnd(group, config)) return@map group
++            val offSince = offSince(settings, group, nowMs)
++            if (UnlockGapSchedule.nextDayEndAfter(offSince, config) <= nowMs) {
++                turnedOn += group.id
++                group.copy(isActive = true, temporarilyDisabledUntilMs = 0L)
++            } else {
++                waitingSince[group.id] = offSince
++                group
++            }
++        }
++        if (turnedOn.isEmpty() && waitingSince == settings.reenableOffSince) {
++            return Pass(settings, emptySet())
++        }
++        return Pass(settings.copy(blockedAppGroups = groups, reenableOffSince = waitingSince), turnedOn)
++    }
++
++    /** When each block that waits for day end turns back on, by group id. */
++    fun turnBackOnTimes(settings: Settings, nowMs: Long): Map<String, Long> {
++        val config = settings.unlockGapConfig
++        return settings.blockedAppGroups
++            .filter { waitsForDayEnd(it, config) }
++            .associate { it.id to UnlockGapSchedule.nextDayEndAfter(offSince(settings, it, nowMs), config) }
++    }
++
++    /** When the next waiting block turns back on, or null when none waits. */
++    fun nextTurnOnAt(settings: Settings, nowMs: Long): Long? =
++        turnBackOnTimes(settings, nowMs).values.filter { it != Long.MAX_VALUE }.minOrNull()
++
++    // A block first seen off now has waited since now. A clock set back must not push the day end away.
++    private fun offSince(settings: Settings, group: AppGroup, nowMs: Long): Long =
++        (settings.reenableOffSince[group.id] ?: nowMs).coerceAtMost(nowMs)
++
++    /**
++     * [groups] as the settings change delay compares them. A block that waits for day end still
++     * holds, like one on a timed break: it can be turned on or left as it is, but not emptied,
++     * loosened or deleted while it is off.
++     */
++    fun forComparing(groups: List<AppGroup>, config: UnlockGapConfig): List<AppGroup> = groups.map {
++        if (waitsForDayEnd(it, config)) it.copy(temporarilyDisabledUntilMs = Long.MAX_VALUE) else it
++    }
++
++    /**
++     * Whether every block that holds in [old] still turns back on at day end in [new] if it did
++     * before. [waitingPrefs] is a change to the main switch that is still waiting: the blocks
++     * must also keep turning back on once it applies, so the two changes can't be combined to
++     * skip the delay. A block that is off for good holds nothing, so its choice is free.
++     */
++    fun choicesKept(
++        old: List<AppGroup>,
++        oldConfig: UnlockGapConfig,
++        new: List<AppGroup>,
++        newConfig: UnlockGapConfig,
++        waitingPrefs: ReenableBlocksPrefs?
++    ): Boolean = old.all { o ->
++        val holds = o.isActive || o.temporarilyDisabledUntilMs > 0L || waitsForDayEnd(o, oldConfig)
++        if (!holds) return@all true
++        // Deleting a block is judged by the other rules
++        val n = new.find { it.id == o.id } ?: return@all true
++        val keptNow = !turnsBackOn(o, oldConfig) || turnsBackOn(n, newConfig)
++        val keptLater = waitingPrefs == null ||
++            !turnsBackOn(o.reenableAtDayEnd, waitingPrefs) ||
++            turnsBackOn(n.reenableAtDayEnd, waitingPrefs)
++        keptNow && keptLater
++    }
++
++    /**
++     * Whether changing the main switch or which setting wins from [old] to [new] leaves every
++     * block turning back on that does so now. [groups] are the blocks as they are, and
++     * [waitingGroups] as a waiting change will leave them.
++     */
++    fun prefsKept(
++        old: ReenableBlocksPrefs,
++        new: ReenableBlocksPrefs,
++        groups: List<AppGroup>,
++        waitingGroups: List<AppGroup>?
++    ): Boolean = (groups + waitingGroups.orEmpty()).all {
++        !turnsBackOn(it.reenableAtDayEnd, old) || turnsBackOn(it.reenableAtDayEnd, new)
++    }
++}
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
+index 27c588c..ae6f481 100755
+--- a/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/RestrictionComparator.kt
+@@ -52,7 +52,16 @@ object RestrictionComparator {
+         return try {
+             when (field) {
+                 GatedSettingsField.APP_GROUPS ->
+-                    appGroups(current.blockedAppGroups, proposed.blockedAppGroups) &&
++                    // A block that waits to turn back on at day end still holds while it is off
++                    appGroups(
++                        ReenableBlocksRules.forComparing(current.blockedAppGroups, current.unlockGapConfig),
++                        ReenableBlocksRules.forComparing(proposed.blockedAppGroups, proposed.unlockGapConfig)
++                    ) &&
++                        ReenableBlocksRules.choicesKept(
++                            current.blockedAppGroups, current.unlockGapConfig,
++                            proposed.blockedAppGroups, proposed.unlockGapConfig,
++                            waitingReenablePrefs(current)
++                        ) &&
+                         GentlePromptComparator.invertedTargetsKept(current, proposed)
+                 GatedSettingsField.AUTO_DND_GROUPS ->
+                     autoDndGroups(current.autoDndGroups, proposed.autoDndGroups)
+@@ -87,6 +96,13 @@ object RestrictionComparator {
+                     UnlockWaitRules.emergencyUnlock(current.unlockGapConfig, proposed.unlockGapConfig)
+                 GatedSettingsField.UNLOCK_OVERLAP ->
+                     UnlockWaitRules.overlap(current.unlockGapConfig, proposed.unlockGapConfig)
++                GatedSettingsField.REENABLE_BLOCKS ->
++                    ReenableBlocksRules.prefsKept(
++                        current.unlockGapConfig.reenablePrefs(),
++                        proposed.unlockGapConfig.reenablePrefs(),
++                        current.blockedAppGroups,
++                        waitingAppGroups(current)
++                    )
+                 GatedSettingsField.CHANGE_DELAY -> {
+                     // While unlocked, "After I unlock" holds nothing, so dropping it is not weaker
+                     val old = current.settingsChangeDelayConfig2
+@@ -112,7 +128,16 @@ object RestrictionComparator {
+                 val old = LinkedBlocksResolver.resolve(current.blockedAppGroups)
+                 val new = LinkedBlocksResolver.resolve(proposed.blockedAppGroups)
+                 current.copy(blockedAppGroups = LinkedBlocksResolver.resolve(
+-                    mergeStricter(old, new, AppGroup::id) { o, n -> appGroupsWithin(o, n, old, new) }
++                    mergeStricter(old, new, AppGroup::id) { o, n ->
++                        appGroupsWithin(
++                            ReenableBlocksRules.forComparing(o, current.unlockGapConfig),
++                            ReenableBlocksRules.forComparing(n, proposed.unlockGapConfig),
++                            old,
++                            new
++                        ) && ReenableBlocksRules.choicesKept(
++                            o, current.unlockGapConfig, n, proposed.unlockGapConfig, waitingReenablePrefs(current)
++                        )
++                    }
+                 ))
+             }
+             GatedSettingsField.AUTO_DND_GROUPS -> current.copy(
+@@ -130,6 +155,18 @@ object RestrictionComparator {
+         return if (isSameOrStricter(field, current, merged)) merged else current
+     }
+ 
++    /** A change to the main "turn blocks back on" switch that is still waiting, if any. */
++    private fun waitingReenablePrefs(settings: Settings): neth.iecal.curbox.data.models.ReenableBlocksPrefs? =
++        settings.settingsChangeDelayConfig2.pendingChanges
++            .find { it.field == GatedSettingsField.REENABLE_BLOCKS.name }
++            ?.let { gson.fromJson(it.newValueJson, neth.iecal.curbox.data.models.ReenableBlocksPrefs::class.java) }
++
++    /** The app groups as a waiting change will leave them, if one waits. */
++    private fun waitingAppGroups(settings: Settings): List<AppGroup>? =
++        settings.settingsChangeDelayConfig2.pendingChanges
++            .find { it.field == GatedSettingsField.APP_GROUPS.name }
++            ?.let { gson.fromJson(it.newValueJson, Array<AppGroup>::class.java).toList() }
++
+     private fun <T> mergeStricter(
+         old: List<T>,
+         new: List<T>,
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/SettingsBackupCodec.kt b/app/src/main/java/neth/iecal/curbox/utils/SettingsBackupCodec.kt
+index d7e423b..787c7af 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/SettingsBackupCodec.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/SettingsBackupCodec.kt
+@@ -96,6 +96,7 @@ object SettingsBackupCodec {
+         activePomodoroState = PomodoroState(),
+         nextWebsiteRecheckTime = 0L,
+         missedUsageGaps = emptyList(),
++        reenableOffSince = emptyMap(),
+         serviceProtectionConfig = settings.serviceProtectionConfig.copy(appBlockerLastAliveMs = 0L),
+         settingsChangeDelayConfig2 = settings.settingsChangeDelayConfig2.copy(pendingChanges = emptyList()),
+         waitClock = WaitClock(),
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/SettingsChangeDelayUtils.kt b/app/src/main/java/neth/iecal/curbox/utils/SettingsChangeDelayUtils.kt
+index e238d7f..d7259cb 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/SettingsChangeDelayUtils.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/SettingsChangeDelayUtils.kt
+@@ -69,6 +69,7 @@ object SettingsChangeDelayUtils {
+                 GatedSettingsField.UNLOCK_GAP -> R.string.change_delay_field_unlock_gap
+                 GatedSettingsField.EMERGENCY_UNLOCK -> R.string.change_delay_field_emergency_unlock
+                 GatedSettingsField.UNLOCK_OVERLAP -> R.string.change_delay_field_unlock_overlap
++                GatedSettingsField.REENABLE_BLOCKS -> R.string.change_delay_field_reenable_blocks
+                 GatedSettingsField.CHANGE_DELAY, null -> R.string.change_delay_field_change_delay
+             }
+         )
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/UnlockGapFields.kt b/app/src/main/java/neth/iecal/curbox/utils/UnlockGapFields.kt
+index e651a18..03a70bb 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/UnlockGapFields.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/UnlockGapFields.kt
+@@ -6,14 +6,16 @@ import com.google.gson.JsonParser
+ import neth.iecal.curbox.data.models.EmergencyUnlockPrefs
+ import neth.iecal.curbox.data.models.GatedSettingsField
+ import neth.iecal.curbox.data.models.PendingSettingsChange
++import neth.iecal.curbox.data.models.ReenableBlocksPrefs
+ import neth.iecal.curbox.data.models.Settings
+ import neth.iecal.curbox.data.models.UnlockGapConfig
+ import neth.iecal.curbox.data.models.UnlockGapDayEnds
+ import neth.iecal.curbox.data.models.UnlockGapOverlapPrefs
+ 
+ /**
+- * The three gated parts of [UnlockGapConfig]: day ends, emergency unlock, and overlaps. Each
+- * applies only its own part, so a change waiting for one never holds back or overwrites another.
++ * The gated parts of [UnlockGapConfig]: day ends, emergency unlock, overlaps, and turning blocks
++ * back on at day end. Each applies only its own part, so a change waiting for one never holds
++ * back or overwrites another.
+  */
+ internal object UnlockGapFields {
+ 
+@@ -22,6 +24,7 @@ internal object UnlockGapFields {
+         GatedSettingsField.UNLOCK_GAP -> UnlockGapDayEnds(settings.unlockGapConfig.dayEndMinutes)
+         GatedSettingsField.EMERGENCY_UNLOCK -> settings.unlockGapConfig.emergencyUnlockPrefs()
+         GatedSettingsField.UNLOCK_OVERLAP -> settings.unlockGapConfig.overlapPrefs()
++        GatedSettingsField.REENABLE_BLOCKS -> settings.unlockGapConfig.reenablePrefs()
+         else -> throw IllegalArgumentException("Not an unlock wait field")
+     }
+ 
+@@ -49,6 +52,13 @@ internal object UnlockGapFields {
+                     overlapWaitMode = overlap.overlapWaitMode
+                 )
+             }
++            GatedSettingsField.REENABLE_BLOCKS -> {
++                val reenable = gson.fromJson(valueJson, ReenableBlocksPrefs::class.java)
++                config.copy(
++                    reenableBlocksAtDayEnd = reenable.reenableBlocksAtDayEnd,
++                    reenableMainSwitchWins = reenable.reenableMainSwitchWins
++                )
++            }
+             else -> throw IllegalArgumentException("Not an unlock wait field")
+         }
+         return settings.copy(unlockGapConfig = updated)
+diff --git a/app/src/main/java/neth/iecal/curbox/utils/WaitingChange.kt b/app/src/main/java/neth/iecal/curbox/utils/WaitingChange.kt
+index 18cb1d3..34a011f 100644
+--- a/app/src/main/java/neth/iecal/curbox/utils/WaitingChange.kt
++++ b/app/src/main/java/neth/iecal/curbox/utils/WaitingChange.kt
+@@ -90,6 +90,7 @@ class LiveAndRequested(val live: Settings, val requested: Settings, val isLocked
+         GatedSettingsField.APP_USAGE_TRACKING -> isAppUsageTrackingEnabled
+         GatedSettingsField.WEBSITE_USAGE_TRACKING -> isWebsiteUsageTrackingEnabled
+         GatedSettingsField.UNLOCK_OVERLAP -> unlockGapConfig.harderWaitOnOverlap
++        GatedSettingsField.REENABLE_BLOCKS -> unlockGapConfig.reenableBlocksAtDayEnd
+         // These have no single switch, so a waiting change to them is always an edit.
+         GatedSettingsField.APP_GROUPS,
+         GatedSettingsField.AUTO_DND_GROUPS,
+diff --git a/app/src/main/res/layout/fragment_create_app_group.xml b/app/src/main/res/layout/fragment_create_app_group.xml
+index 3a6995b..fb24878 100644
+--- a/app/src/main/res/layout/fragment_create_app_group.xml
++++ b/app/src/main/res/layout/fragment_create_app_group.xml
+@@ -185,6 +185,19 @@
+                 app:icon="@drawable/ic_timer_aesthetic"
+                 app:iconTint="?attr/colorOnSurfaceVariant" />
+ 
++            <com.google.android.material.button.MaterialButton
++                android:id="@+id/btn_reenable"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginBottom="8dp"
++                android:minHeight="60dp"
++                android:text="@string/reenable_blocks_row_title"
++                android:textColor="?attr/colorOnSurfaceVariant"
++                app:backgroundTint="?attr/colorSurfaceContainer"
++                app:cornerRadius="16dp"
++                app:icon="@drawable/baseline_refresh_24"
++                app:iconTint="?attr/colorOnSurfaceVariant" />
++
+             <com.google.android.material.button.MaterialButton
+                 android:id="@+id/btn_configure_usage"
+                 android:layout_width="match_parent"
+diff --git a/app/src/main/res/layout/fragment_unlock_gap.xml b/app/src/main/res/layout/fragment_unlock_gap.xml
+index c38dca8..c6e9150 100644
+--- a/app/src/main/res/layout/fragment_unlock_gap.xml
++++ b/app/src/main/res/layout/fragment_unlock_gap.xml
+@@ -93,6 +93,113 @@
+             android:layout_height="wrap_content"
+             android:layout_marginTop="8dp" />
+ 
++        <com.google.android.material.card.MaterialCardView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="16dp"
++            app:cardBackgroundColor="?attr/colorSurfaceContainer"
++            app:cardCornerRadius="20dp"
++            app:cardElevation="0dp"
++            app:strokeWidth="0dp">
++
++            <LinearLayout
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:orientation="vertical"
++                android:padding="20dp">
++
++                <TextView
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:text="@string/reenable_blocks_title"
++                    android:textAppearance="@style/TextAppearance.Material3.TitleMedium"
++                    android:textColor="?attr/colorOnSurface" />
++
++                <LinearLayout
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="8dp"
++                    android:gravity="center_vertical"
++                    android:orientation="horizontal">
++
++                    <LinearLayout
++                        android:layout_width="0dp"
++                        android:layout_height="wrap_content"
++                        android:layout_marginEnd="16dp"
++                        android:layout_weight="1"
++                        android:orientation="vertical">
++
++                        <TextView
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:text="@string/reenable_blocks_switch"
++                            android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
++                            android:textColor="?attr/colorOnSurface" />
++
++                        <TextView
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:layout_marginTop="2dp"
++                            android:text="@string/reenable_blocks_switch_desc"
++                            android:textAppearance="@style/TextAppearance.Material3.BodySmall"
++                            android:textColor="?attr/colorOnSurfaceVariant" />
++                    </LinearLayout>
++
++                    <com.google.android.material.materialswitch.MaterialSwitch
++                        android:id="@+id/switch_reenable_blocks"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content" />
++                </LinearLayout>
++
++                <com.google.android.material.divider.MaterialDivider
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginVertical="16dp" />
++
++                <TextView
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:text="@string/reenable_blocks_wins_title"
++                    android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
++                    android:textColor="?attr/colorOnSurface" />
++
++                <RadioGroup
++                    android:id="@+id/radio_reenable_wins"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="4dp">
++
++                    <com.google.android.material.radiobutton.MaterialRadioButton
++                        android:id="@+id/radio_reenable_block_wins"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:text="@string/reenable_blocks_wins_block" />
++
++                    <com.google.android.material.radiobutton.MaterialRadioButton
++                        android:id="@+id/radio_reenable_main_wins"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:text="@string/reenable_blocks_wins_main" />
++                </RadioGroup>
++
++                <TextView
++                    android:id="@+id/text_reenable_wins_desc"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="4dp"
++                    android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
++                    android:textColor="?attr/colorOnSurfaceVariant" />
++
++            </LinearLayout>
++        </com.google.android.material.card.MaterialCardView>
++
++        <neth.iecal.curbox.ui.views.WaitingChangeView
++            android:id="@+id/waiting_reenable"
++            style="@style/Widget.Curbox.WaitingChange"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp" />
++
+         <com.google.android.material.card.MaterialCardView
+             android:layout_width="match_parent"
+             android:layout_height="wrap_content"
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index d1c4a46..a08ed05 100755
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -2309,7 +2309,7 @@
+     <string name="change_delay_field_emergency_unlock">Emergency unlock</string>
+     <string name="change_delay_field_unlock_overlap">Unlock waits when blocks overlap</string>
+     <string name="unlock_gap_title">Unlock waits</string>
+-    <string name="unlock_gap_card_subtitle">When your day ends, overlapping blocks and your emergency password</string>
++    <string name="unlock_gap_card_subtitle">When your day ends, turning blocks back on, overlapping blocks and your emergency password</string>
+     <string name="unlock_gap_help_popup">App groups can add a cooldown after each unlock and a wait before Proceed that grows with each unlock. Here you pick when your day ends, so the waits start small again, and what happens when two blocks overlap. You can also set an emergency password that unlocks right away.</string>
+     <string name="unlock_gap_day_end_title">When your day ends</string>
+     <string name="unlock_gap_day_end_desc">The waits start over at this time, or earlier when a block\'s hours end. A late time like 3:00 counts as the same night. Example: Friday at 4:00 means Saturday at 4:00 in the morning.</string>
+@@ -2347,4 +2347,25 @@
+     <string name="waiting_emergency_changed">Changes the emergency password</string>
+     <string name="waiting_emergency_removed">Removes the emergency password</string>
+     <string name="waiting_emergency_per_day">Emergency unlocks per day</string>
++
++    <!-- Turn blocks back on at day end -->
++    <string name="change_delay_field_reenable_blocks">Turning blocks back on at day end</string>
++    <string name="reenable_blocks_title">Blocks you switch off</string>
++    <string name="reenable_blocks_switch">Turn blocks back on at day end</string>
++    <string name="reenable_blocks_switch_desc">A block you switch off and leave off turns back on at the next day end, set above. A timed break keeps its own end time.</string>
++    <string name="reenable_blocks_wins_title">When a block has its own setting</string>
++    <string name="reenable_blocks_wins_block">The block\'s setting wins</string>
++    <string name="reenable_blocks_wins_main">This switch wins</string>
++    <string name="reenable_blocks_wins_block_desc">A block set to Always or Never does that. Every other block follows this switch. Set it per block in the block\'s editor.</string>
++    <string name="reenable_blocks_wins_main_desc">Every block follows this switch, whatever its own setting says.</string>
++    <string name="reenable_blocks_row_title">Turn back on at day end</string>
++    <string name="reenable_blocks_row">Turn back on at day end: %1$s</string>
++    <string name="reenable_blocks_row_main_wins_on">Turn back on at day end: on (the main switch decides)</string>
++    <string name="reenable_blocks_row_main_wins_off">Turn back on at day end: off (the main switch decides)</string>
++    <string name="reenable_blocks_choice_main">Main setting</string>
++    <string name="reenable_blocks_choice_main_on">Main setting (on)</string>
++    <string name="reenable_blocks_choice_main_off">Main setting (off)</string>
++    <string name="reenable_blocks_choice_always">Always</string>
++    <string name="reenable_blocks_choice_never">Never</string>
++    <string name="reenable_blocks_list_status">Turns back on at %1$s</string>
+ </resources>
+diff --git a/app/src/test/java/neth/iecal/curbox/utils/ReenableBlocksRulesTest.kt b/app/src/test/java/neth/iecal/curbox/utils/ReenableBlocksRulesTest.kt
+new file mode 100644
+index 0000000..624ae03
+--- /dev/null
++++ b/app/src/test/java/neth/iecal/curbox/utils/ReenableBlocksRulesTest.kt
+@@ -0,0 +1,339 @@
++package neth.iecal.curbox.utils
++
++import com.google.gson.Gson
++import neth.iecal.curbox.data.models.AppGroup
++import neth.iecal.curbox.data.models.AppGroupConfig
++import neth.iecal.curbox.data.models.AppTimeConfig
++import neth.iecal.curbox.data.models.AppUsageConfig
++import neth.iecal.curbox.data.models.GatedSettingsField
++import neth.iecal.curbox.data.models.PendingSettingsChange
++import neth.iecal.curbox.data.models.ReenableBlocksPrefs
++import neth.iecal.curbox.data.models.ReenableChoice
++import neth.iecal.curbox.data.models.Settings
++import neth.iecal.curbox.data.models.SettingsChangeDelayConfig
++import neth.iecal.curbox.data.models.UnlockGapConfig
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertSame
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.util.Calendar
++
++/**
++ * Blocks that are switched off turn back on at day end, by each block's own choice or the main
++ * switch, and the settings change delay treats giving that up as a weaker change.
++ */
++class ReenableBlocksRulesTest {
++
++    private val gson = Gson()
++
++    /** Day ends at 4:00 on every weekday. */
++    private fun config(mainSwitch: Boolean, mainSwitchWins: Boolean = false) = UnlockGapConfig(
++        dayEndMinutes = List(7) { 240 },
++        reenableBlocksAtDayEnd = mainSwitch,
++        reenableMainSwitchWins = mainSwitchWins
++    )
++
++    private fun group(
++        id: String,
++        isActive: Boolean = true,
++        choice: ReenableChoice = ReenableChoice.MAIN_SETTING,
++        until: Long = 0L,
++        apps: List<String> = listOf("example.app")
++    ) = AppGroup(
++        id = id,
++        name = id,
++        isActive = isActive,
++        temporarilyDisabledUntilMs = until,
++        selectedPackages = apps,
++        config = AppGroupConfig(schedule = AppTimeConfig.allDay(), usage = AppUsageConfig(uniformLimit = 0)),
++        reenableAtDayEnd = choice.name
++    )
++
++    /** A time in the middle of January, where no clock change gets in the way. */
++    private fun time(day: Int, hour: Int, minute: Int = 0): Long = Calendar.getInstance().apply {
++        clear()
++        set(2026, Calendar.JANUARY, 12 + day, hour, minute, 0)
++    }.timeInMillis
++
++    private fun settings(config: UnlockGapConfig, vararg groups: AppGroup) =
++        Settings(blockedAppGroups = groups.toList(), unlockGapConfig = config)
++
++    private fun groupsOk(old: Settings, new: List<AppGroup>) = RestrictionComparator.isSameOrStricter(
++        GatedSettingsField.APP_GROUPS, old, old.copy(blockedAppGroups = new)
++    )
++
++    private fun prefsOk(old: Settings, new: UnlockGapConfig) = RestrictionComparator.isSameOrStricter(
++        GatedSettingsField.REENABLE_BLOCKS, old, old.copy(unlockGapConfig = new)
++    )
++
++    private fun Settings.withWaiting(field: GatedSettingsField, value: Any) = copy(
++        settingsChangeDelayConfig2 = SettingsChangeDelayConfig(
++            isEnabled = true,
++            delayMinutes = 60,
++            pendingChanges = listOf(PendingSettingsChange(field.name, gson.toJson(value), 1L, 2L))
++        )
++    )
++
++    @Test
++    fun aBlocksOwnChoiceWinsByDefault() {
++        val on = ReenableBlocksPrefs(reenableBlocksAtDayEnd = true)
++        val off = ReenableBlocksPrefs(reenableBlocksAtDayEnd = false)
++        assertTrue(ReenableBlocksRules.turnsBackOn(ReenableChoice.MAIN_SETTING.name, on))
++        assertFalse(ReenableBlocksRules.turnsBackOn(ReenableChoice.MAIN_SETTING.name, off))
++        assertTrue(ReenableBlocksRules.turnsBackOn(ReenableChoice.ALWAYS.name, off))
++        assertFalse(ReenableBlocksRules.turnsBackOn(ReenableChoice.NEVER.name, on))
++        // Settings saved before this feature, or by a newer version, follow the main switch
++        assertTrue(ReenableBlocksRules.turnsBackOn("", on))
++        assertFalse(ReenableBlocksRules.turnsBackOn(null, off))
++        assertTrue(ReenableBlocksRules.turnsBackOn("SOMETHING_NEW", on))
++    }
++
++    @Test
++    fun theMainSwitchCanDecideForEveryBlock() {
++        val on = ReenableBlocksPrefs(reenableBlocksAtDayEnd = true, reenableMainSwitchWins = true)
++        val off = ReenableBlocksPrefs(reenableBlocksAtDayEnd = false, reenableMainSwitchWins = true)
++        ReenableChoice.values().forEach {
++            assertTrue(ReenableBlocksRules.turnsBackOn(it.name, on))
++            assertFalse(ReenableBlocksRules.turnsBackOn(it.name, off))
++        }
++    }
++
++    @Test
++    fun settingsFromBeforeThisFeatureLoadWithItOff() {
++        val oldGroup = gson.fromJson("""{"id":"a","isActive":false}""", AppGroup::class.java)
++        assertEquals(ReenableChoice.MAIN_SETTING, ReenableChoice.of(oldGroup.reenableAtDayEnd))
++        val oldSettings = gson.fromJson("""{"blockedAppGroups":[{"id":"a"}]}""", Settings::class.java)
++        assertFalse(oldSettings.unlockGapConfig.reenableBlocksAtDayEnd)
++        assertFalse(oldSettings.unlockGapConfig.reenableMainSwitchWins)
++        assertTrue(oldSettings.reenableOffSince.isEmpty())
++        // With it off, a check changes nothing
++        assertSame(oldSettings, ReenableBlocksRules.atDayEnd(oldSettings, time(0, 12)).settings)
++    }
++
++    @Test
++    fun aBlockLeftOffTurnsBackOnAtDayEnd() {
++        val start = settings(config(mainSwitch = true), group("a", isActive = false), group("b"))
++
++        val evening = ReenableBlocksRules.atDayEnd(start, time(0, 22))
++        assertTrue(evening.turnedOn.isEmpty())
++        assertEquals(mapOf("a" to time(0, 22)), evening.settings.reenableOffSince)
++        assertFalse(evening.settings.blockedAppGroups[0].isActive)
++
++        val beforeDayEnd = ReenableBlocksRules.atDayEnd(evening.settings, time(1, 3, 59))
++        assertSame(evening.settings, beforeDayEnd.settings)
++
++        val atDayEnd = ReenableBlocksRules.atDayEnd(evening.settings, time(1, 4))
++        assertEquals(setOf("a"), atDayEnd.turnedOn)
++        assertTrue(atDayEnd.settings.blockedAppGroups.all { it.isActive })
++        assertTrue(atDayEnd.settings.reenableOffSince.isEmpty())
++    }
++
++    @Test
++    fun aLateCheckOnlyTurnsOnBlocksThatWereOffBeforeTheDayEnd() {
++        val start = settings(
++            config(mainSwitch = true),
++            group("before", isActive = false),
++            group("after", isActive = false)
++        ).copy(reenableOffSince = mapOf("before" to time(0, 22), "after" to time(1, 4, 30)))
++
++        // The phone slept through the 4:00 day end, and the check only runs at 9:00
++        val late = ReenableBlocksRules.atDayEnd(start, time(1, 9))
++        assertEquals(setOf("before"), late.turnedOn)
++        assertEquals(mapOf("after" to time(1, 4, 30)), late.settings.reenableOffSince)
++
++        val nextDay = ReenableBlocksRules.atDayEnd(late.settings, time(2, 4))
++        assertEquals(setOf("after"), nextDay.turnedOn)
++    }
++
++    @Test
++    fun timedBreaksAndBlocksSetToNeverAreLeftAlone() {
++        val start = settings(
++            config(mainSwitch = true),
++            group("timed", isActive = false, until = time(5, 0)),
++            group("never", isActive = false, choice = ReenableChoice.NEVER),
++            group("untilTurnedOn", isActive = false, until = -1L)
++        )
++        val evening = ReenableBlocksRules.atDayEnd(start, time(0, 22))
++        assertEquals(setOf("untilTurnedOn"), evening.settings.reenableOffSince.keys)
++
++        val nextDay = ReenableBlocksRules.atDayEnd(evening.settings, time(1, 5))
++        assertEquals(setOf("untilTurnedOn"), nextDay.turnedOn)
++        val groups = nextDay.settings.blockedAppGroups.associateBy { it.id }
++        assertFalse(groups.getValue("timed").isActive)
++        assertEquals(time(5, 0), groups.getValue("timed").temporarilyDisabledUntilMs)
++        assertFalse(groups.getValue("never").isActive)
++        assertTrue(groups.getValue("untilTurnedOn").isActive)
++        assertEquals(0L, groups.getValue("untilTurnedOn").temporarilyDisabledUntilMs)
++    }
++
++    @Test
++    fun aBlockThatNoLongerWaitsIsForgotten() {
++        val waiting = settings(config(mainSwitch = true), group("a", isActive = false), group("gone", isActive = false))
++            .copy(reenableOffSince = mapOf("a" to time(0, 22), "gone" to time(0, 22)))
++
++        // Turned on by hand, deleted, or the main switch turned off
++        val turnedOn = waiting.copy(blockedAppGroups = listOf(group("a")))
++        assertTrue(ReenableBlocksRules.atDayEnd(turnedOn, time(0, 23)).settings.reenableOffSince.isEmpty())
++        val switchedOff = waiting.copy(unlockGapConfig = config(mainSwitch = false))
++        val pass = ReenableBlocksRules.atDayEnd(switchedOff, time(1, 5))
++        assertTrue(pass.turnedOn.isEmpty())
++        assertTrue(pass.settings.reenableOffSince.isEmpty())
++        assertFalse(pass.settings.blockedAppGroups[0].isActive)
++    }
++
++    @Test
++    fun waitingTimesSurviveSavingAndLoading() {
++        val waiting = ReenableBlocksRules.atDayEnd(
++            settings(config(mainSwitch = true), group("a", isActive = false, choice = ReenableChoice.ALWAYS)), time(0, 22)
++        ).settings
++        val loaded = gson.fromJson(gson.toJson(waiting), Settings::class.java)
++        assertEquals(mapOf("a" to time(0, 22)), loaded.reenableOffSince)
++        assertEquals(ReenableChoice.ALWAYS.name, loaded.blockedAppGroups[0].reenableAtDayEnd)
++        assertEquals(setOf("a"), ReenableBlocksRules.atDayEnd(loaded, time(1, 4)).turnedOn)
++    }
++
++    @Test
++    fun aClockSetBackDoesNotMoveTheDayEndAway() {
++        val start = settings(config(mainSwitch = true), group("a", isActive = false))
++            .copy(reenableOffSince = mapOf("a" to time(3, 12)))
++        val pass = ReenableBlocksRules.atDayEnd(start, time(0, 22))
++        assertEquals(mapOf("a" to time(0, 22)), pass.settings.reenableOffSince)
++    }
++
++    @Test
++    fun theListKnowsWhenEachBlockTurnsBackOn() {
++        val start = settings(
++            config(mainSwitch = false),
++            group("always", isActive = false, choice = ReenableChoice.ALWAYS),
++            group("follows", isActive = false),
++            group("on", choice = ReenableChoice.ALWAYS)
++        ).copy(reenableOffSince = mapOf("always" to time(0, 22)))
++        assertEquals(mapOf("always" to time(1, 4)), ReenableBlocksRules.turnBackOnTimes(start, time(0, 23)))
++        assertEquals(time(1, 4), ReenableBlocksRules.nextTurnOnAt(start, time(0, 23)))
++        assertNull(ReenableBlocksRules.nextTurnOnAt(settings(config(mainSwitch = false), group("x", isActive = false)), 0L))
++        // A block not seen off before counts from now: after 4:00 that is the next morning
++        val fresh = settings(config(mainSwitch = true), group("a", isActive = false))
++        assertEquals(mapOf("a" to time(2, 4)), ReenableBlocksRules.turnBackOnTimes(fresh, time(1, 9)))
++    }
++
++    @Test
++    fun switchingABlockOffStillWaits() {
++        val old = settings(config(mainSwitch = true), group("a"))
++        assertFalse(groupsOk(old, listOf(group("a", isActive = false))))
++    }
++
++    @Test
++    fun anOffBlockThatTurnsBackOnStillHolds() {
++        val old = settings(config(mainSwitch = true), group("a", isActive = false, apps = listOf("one.app", "two.app")))
++        // Left as it is, turned on, or made stricter
++        assertTrue(groupsOk(old, old.blockedAppGroups))
++        assertTrue(groupsOk(old, listOf(group("a", apps = listOf("one.app", "two.app")))))
++        assertTrue(groupsOk(old, listOf(group("a", isActive = false, apps = listOf("one.app", "two.app", "three.app")))))
++        // Emptied, deleted, or told not to turn back on
++        assertFalse(groupsOk(old, listOf(group("a", isActive = false, apps = listOf("one.app")))))
++        assertFalse(groupsOk(old, emptyList()))
++        assertFalse(groupsOk(old, listOf(
++            group("a", isActive = false, choice = ReenableChoice.NEVER, apps = listOf("one.app", "two.app"))
++        )))
++    }
++
++    @Test
++    fun anOffBlockThatStaysOffIsFreeToChange() {
++        val old = settings(config(mainSwitch = false), group("a", isActive = false, apps = listOf("one.app", "two.app")))
++        assertTrue(groupsOk(old, listOf(group("a", isActive = false, apps = listOf("one.app")))))
++        assertTrue(groupsOk(old, emptyList()))
++        assertTrue(groupsOk(old, listOf(group("a", isActive = false, choice = ReenableChoice.NEVER))))
++        assertTrue(groupsOk(old, listOf(group("a", isActive = false, choice = ReenableChoice.ALWAYS))))
++        // The same for a block set to Never while the main switch is on
++        val never = settings(config(mainSwitch = true), group("a", isActive = false, choice = ReenableChoice.NEVER))
++        assertTrue(groupsOk(never, emptyList()))
++    }
++
++    @Test
++    fun givingUpABlocksChoiceIsWeakerAndTakingItOnIsNot() {
++        val mainOff = settings(config(mainSwitch = false), group("a", choice = ReenableChoice.ALWAYS))
++        assertFalse(groupsOk(mainOff, listOf(group("a", choice = ReenableChoice.NEVER))))
++        assertFalse(groupsOk(mainOff, listOf(group("a", choice = ReenableChoice.MAIN_SETTING))))
++        assertTrue(groupsOk(mainOff, listOf(group("a", choice = ReenableChoice.ALWAYS))))
++
++        val mainOn = settings(config(mainSwitch = true), group("a"))
++        assertTrue(groupsOk(mainOn, listOf(group("a", choice = ReenableChoice.ALWAYS))))
++        assertFalse(groupsOk(mainOn, listOf(group("a", choice = ReenableChoice.NEVER))))
++        // With the main switch on, Always and "main setting" do the same
++        val always = settings(config(mainSwitch = true), group("a", choice = ReenableChoice.ALWAYS))
++        assertTrue(groupsOk(always, listOf(group("a"))))
++
++        // While the main switch decides for every block, a block's own choice changes nothing
++        val mainWins = settings(config(mainSwitch = true, mainSwitchWins = true), group("a", choice = ReenableChoice.ALWAYS))
++        assertTrue(groupsOk(mainWins, listOf(group("a", choice = ReenableChoice.NEVER))))
++    }
++
++    @Test
++    fun theMainSwitchWaitsOnlyWhenABlockLosesByIt() {
++        val follows = settings(config(mainSwitch = true), group("a"), group("b", choice = ReenableChoice.ALWAYS))
++        assertFalse(prefsOk(follows, config(mainSwitch = false)))
++        assertTrue(prefsOk(follows, config(mainSwitch = true, mainSwitchWins = true)))
++
++        val allAlways = settings(config(mainSwitch = true), group("a", choice = ReenableChoice.ALWAYS))
++        assertTrue(prefsOk(allAlways, config(mainSwitch = false)))
++        // Letting a main switch that is off decide takes Always away
++        assertFalse(prefsOk(allAlways, config(mainSwitch = false, mainSwitchWins = true)))
++
++        val off = settings(config(mainSwitch = false), group("a"), group("b", choice = ReenableChoice.NEVER))
++        assertTrue(prefsOk(off, config(mainSwitch = true)))
++        assertTrue(prefsOk(off, config(mainSwitch = true, mainSwitchWins = true)))
++
++        // Giving the choice back to the blocks frees one that is set to Never
++        val mainWins = settings(config(mainSwitch = true, mainSwitchWins = true), group("a", choice = ReenableChoice.NEVER))
++        assertFalse(prefsOk(mainWins, config(mainSwitch = true)))
++        val noneNever = settings(config(mainSwitch = true, mainSwitchWins = true), group("a"))
++        assertTrue(prefsOk(noneNever, config(mainSwitch = true)))
++    }
++
++    @Test
++    fun twoChangesCannotBeCombinedToSkipTheDelay() {
++        // The main switch waits to turn off (it holds "b"). Dropping "a" to the main setting
++        // changes nothing today, but would turn "a" loose once that change applies.
++        val mainSwitchWaiting = settings(
++            config(mainSwitch = true), group("a", choice = ReenableChoice.ALWAYS), group("b")
++        ).withWaiting(GatedSettingsField.REENABLE_BLOCKS, ReenableBlocksPrefs(reenableBlocksAtDayEnd = false))
++        assertFalse(groupsOk(mainSwitchWaiting, listOf(group("a"), group("b"))))
++        assertTrue(groupsOk(mainSwitchWaiting, mainSwitchWaiting.blockedAppGroups))
++
++        // The other way round: a waiting group change drops "a" to the main setting, so the
++        // main switch can no longer be turned off at once.
++        val groupsWaiting = settings(
++            config(mainSwitch = true), group("a", choice = ReenableChoice.ALWAYS)
++        ).withWaiting(GatedSettingsField.APP_GROUPS, listOf(group("a", apps = emptyList())))
++        assertFalse(prefsOk(groupsWaiting, config(mainSwitch = false)))
++        val nothingWaiting = settings(config(mainSwitch = true), group("a", choice = ReenableChoice.ALWAYS))
++        assertTrue(prefsOk(nothingWaiting, config(mainSwitch = false)))
++    }
++
++    @Test
++    fun aWaitingBlockIsKeptWhenAnotherGroupGetsStricter() {
++        val old = settings(config(mainSwitch = true), group("off", isActive = false), group("on"))
++        val proposed = old.copy(blockedAppGroups = listOf(group("on", apps = listOf("example.app", "more.app"))))
++        val merged = RestrictionComparator.applyStricterGroups(GatedSettingsField.APP_GROUPS, old, proposed)
++        val groups = merged.blockedAppGroups.associateBy { it.id }
++        assertEquals(setOf("off", "on"), groups.keys)
++        assertFalse(groups.getValue("off").isActive)
++        assertEquals(0L, groups.getValue("off").temporarilyDisabledUntilMs)
++        assertEquals(listOf("example.app", "more.app"), groups.getValue("on").selectedPackages)
++    }
++
++    @Test
++    fun theSharedSettingAppliesOnlyItself() {
++        val current = Settings(unlockGapConfig = UnlockGapConfig(dayEndMinutes = List(7) { 60 }, emergencyPasswordHash = "abc"))
++        val json = gson.toJson(UnlockGapFields.valueOf(
++            Settings(unlockGapConfig = config(mainSwitch = true, mainSwitchWins = true)), GatedSettingsField.REENABLE_BLOCKS
++        ))
++        val applied = UnlockGapFields.withValue(current, GatedSettingsField.REENABLE_BLOCKS, json, gson)
++        assertTrue(applied.unlockGapConfig.reenableBlocksAtDayEnd)
++        assertTrue(applied.unlockGapConfig.reenableMainSwitchWins)
++        assertEquals(List(7) { 60 }, applied.unlockGapConfig.dayEndMinutes)
++        assertEquals("abc", applied.unlockGapConfig.emergencyPasswordHash)
++    }
++}
+-- 
+2.43.0
+

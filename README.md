@@ -1,6 +1,6 @@
 # curbox-patcher
 
-Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with twelve extra patches:
+Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with thirteen extra patches:
 
 - **Grayscale: Curbox only switches off a grayscale filter it switched on itself.** Filters that you or another app (such as GrayScaler+) turn on are left alone. With no grayscale groups, or all groups disabled, Curbox never changes the grayscale setting.
 - **Firefox: links opened from another app are checked right away.** In stock Curbox, a link opened in Firefox from a text or chat showed its first page unblocked, and the block only came on the first tap inside the page.
@@ -14,6 +14,7 @@ Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid f
 - **Websites that stay open: a blocked browser can still show a few websites.** In a browser group's Quick browser windows settings, list websites (one per line, website group patterns) that the full browser may show while the group blocks it, such as a restaurant menu opened from a QR code. Curbox waits up to 3 seconds for the browser to show its address; any other website, the start page or no address brings the warning back, also when you move to another site later. Adding websites waits out the settings change delay, and a browser with allowed websites is never paused. Checked on an emulator with Firefox: the allowed site stayed open 3 of 3 times, another site was blocked 3 of 3 times, and moving from the allowed site to another one brought the warning back in about 2 seconds.
 - **UI hider: covers stay up over apps that send few events.** In stock Curbox, a notification or another app's activity could take a UI hider script's covers off a quiet app such as Facebook Lite, and they stayed off until you touched the screen.
 - **Notification filter: only the apps you allow can notify you.** Notifications from every other app are taken away as they arrive and kept in a list you can read any time (for 7 days), like the filter in Minimalist Phone, but without using it as your launcher. Rules per app and per type of notification, sensible defaults (people, time and money apps), a quiet count notification, reminders at times you pick, and optional filtering of apps an app group is blocking.
+- **Turn back on: a block you switch off comes back at day end.** A block that is switched off and left off turns back on at the next day end (the unlock waits' day end). One main switch (Reducers > Advanced > Unlock waits), plus a choice per block in its editor: main setting, always or never. A block's own choice wins by default; a setting lets the main switch decide for every block instead. Giving any of it up is a weaker change, so it waits out the settings change delay. Not yet built or checked on a phone (see its section).
 
 Unofficial build, not made by the Curbox developers. Supports Curbox **8 and later**. The patches are made against Curbox 8; the builds for Curbox 6 and 7 stay under Releases. The overlap viewer is set aside in `patches-later/` until it is rebuilt for Curbox 8 (see below).
 
@@ -270,13 +271,46 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
 - **Stored data.** One new field, `filter`, inside the Scheduled Notifications settings, with defaults (old backups still load). Filtered notifications and counts are in their own small database, `notification_filter.db`, so Curbox's main database never changes (see [ADR 2](doc/adr/0002-separate-database-for-the-notification-filter.md)). They are not part of the settings backup.
 - **Files:** new `NotificationFilter.kt`, `NotificationFilterRules.kt` (rules only), `NotificationFilterConfig.kt`, `NotificationFilterDatabase.kt`, `NotificationFilterDefaults.kt`, `NotificationFilterReminders.kt`, `NotificationFilterActivity.kt` and its three screens, layouts, two menus, `strings_notification_filter.xml`; small edits to `ScheduledNotificationsService.kt` (hook lines), `ScheduledNotificationsConfig.kt` (one field), `RestrictionComparator.kt` (one function split), the Scheduled Notifications screen, view model and layout, and the manifest. No edits to `strings.xml`, `Settings.kt`, `DataStore.kt` or `AppBlocker.kt`, so it applies cleanly beside the other patches.
 
+### What the turn back on patch changes
+
+- **Why.** With the settings change delay on, switching a block off waits out the delay, and after that the block stays off until you switch it on again yourself. Stock Curbox's timed break ("Temporarily disable") only shows while the delay is off.
+- **What it does.** A block that is switched off and left off turns back on at the next day end. That is the same day end the unlock waits use, set per weekday in Reducers > Advanced > Unlock waits (midnight unless you moved it).
+- **Main switch.** Reducers > Advanced > Unlock waits > **Blocks you switch off** > **Turn blocks back on at day end**. Off by default.
+- **Per block.** In a block's editor, under Schedule: **Turn back on at day end**, with **Main setting**, **Always** or **Never**.
+- **Which one wins.** Under the main switch, **When a block has its own setting**:
+  - **The block's setting wins** (default): a block set to Always or Never does that, and every other block follows the main switch.
+  - **This switch wins**: every block follows the main switch. Each block's own choice is kept for when you change this back.
+- **In the block list**, an off block that will come back shows "Turns back on at 4:00 AM".
+- **What counts as left off.** A block waits from the moment it goes off (with the delay on, that is when the waiting switch off applies). Off at 3:59 with a 4:00 day end: back on at 4:00. Off at 4:01: back on at 4:00 the next day. If the phone was off or asleep at the day end, the check runs when the phone is used again, and still only turns on the blocks that were off before the day end. Turning the main switch on never switches a block on at once; it waits for the next day end.
+- **Timed breaks** (stock "Temporarily disable" for 5 minutes, an hour or custom minutes) keep their own end time. "Until you turn it back on" ends at day end, like a plain switch off.
+- **App groups only** (apps and their websites). The reel blocker, grayscale groups and the other tools are not touched.
+- **Settings change delay.**
+  - Switching a block off waits out the delay as before. This patch only brings it back afterwards.
+  - Turning the main switch off, lowering a block's choice (Always to Main setting or Never), or changing which one wins waits whenever a block would stop turning back on because of it. A change that leaves every block turning back on applies right away, for example the main switch off while every block is set to Always.
+  - A block that is off but will come back still counts as a rule. You can turn it on or make it stricter right away; removing apps, loosening its settings or deleting it waits, the same as for a block that is on. A block that stays off (main switch off, or set to Never) can be changed freely, as in stock Curbox.
+  - A change to the blocks is also checked against a waiting change to the main switch, and the other way round, so the two can't be combined to skip the delay.
+- **Waiting changes.** A waiting change to the block list holds a copy of every block. When a block is turned back on, it is turned on in that copy too, so the waiting change doesn't switch it off again when it applies.
+- **Stored data:** `reenableAtDayEnd` per app group; `reenableBlocksAtDayEnd` and `reenableMainSwitchWins` in the unlock wait settings, gated as the new field `REENABLE_BLOCKS`; `reenableOffSince` in settings (since when each off block has waited; kept on this phone, not synced, and emptied when a backup is restored). All have defaults, so old settings and backups load with the feature off. No database change.
+- **Files:** new `ReenableBlocks.kt` (models), `ReenableBlocksRules.kt` (rules only, unit tested in `ReenableBlocksRulesTest.kt`) and `ReenableRow.kt`. Small edits to `DataStore.kt` (`restoreDueTemporaryAppGroups`, `applyDuePendingChanges`, `clearAllWaits`, `updateGated`, `updateFromSync`, `temporarilyDisableAppGroup`, `earliestTemporaryDisable`), `RestrictionComparator.kt` (`isSameOrStricter`, `applyStricterGroups`), `UnlockGapFields.kt`, `UnlockGapConfig.kt`, `AppGroup`, `Settings`, `GatedSettingsField`, `SettingsBackupCodec.kt`, `WaitingChange.kt`, `WaitingChangeText.kt`, `UnlockWaitWaitingText.kt`, `UnlockGapFragment.kt`, the app group editor, list and view model with their layouts, and `strings.xml`. The patch file is named `zz-reenable-blocks` so it applies last: it builds on unlock waits and linked blocks. Why off blocks count for the delay is in `doc/adr/0003`.
+- **Known gaps:**
+  - The "Temporarily disable" dialog still says "Until you turn it back on" for a block that will come back at day end. The block list shows the real time.
+  - The line in the block list shows the time only, not the day.
+  - A synced device on an older build drops the new fields. That weaker change waits out the settings change delay like any other.
+- **Checked, off the phone only:**
+  - The patch applies after the other twelve on Curbox 8.
+  - 18 new unit tests for the rules and the change delay comparison pass.
+  - 8 scenario runs of the real settings store code with an in-memory store pass: switch off with and without the delay, a waiting change to another block, the main switch, "until you turn it back on", sync.
+  - The existing comparator, linked blocks, unlock wait and backup tests still pass (135 of 136; the one that fails fails the same way without this patch in that setup).
+  - The models, rules, settings store, comparator, backup code and the editor row were compiled with the Kotlin 1.9.24 compiler against the Android 35 API, with stand-ins for the AndroidX classes.
+- **Not checked:** no Gradle build, no emulator, no phone. The three edited screens (settings card, editor row, list line) were not compiled as a whole; the next build of this repo compiles them, and fails without publishing anything if one is wrong.
+
 ## Patching it yourself
 
 **Since Curbox 8 the patches are one stack.** Several depend on each other (the notification filter and unlock intent use linked blocks; the memory fix saves the notification filter's state; unlock intent uses unlock waits). The `curbox-8` branch in the `curbox-android` checkout holds tag `8` plus one commit per patch, in file name order. To change a patch, edit its commit on that branch (`git rebase -i 8`), build with `./gradlew assembleFdroidDebug testFdroidDebugUnitTest`, then export every commit again in order:
 
 ```bash
 cd ../curbox-android
-names=(firefox-url-rescan grayscale linked-blocks notification-filter privacy-logs quick-browser service-leak ui-hider-watch unlock-gap unlock-intent warning-card website-allow-list)
+names=(firefox-url-rescan grayscale linked-blocks notification-filter privacy-logs quick-browser service-leak ui-hider-watch unlock-gap unlock-intent warning-card website-allow-list zz-reenable-blocks)
 i=0; for c in $(git rev-list --reverse 8..curbox-8); do git format-patch -1 "$c" --stdout > "../curbox-patcher/patches/${names[$i]}.patch"; i=$((i+1)); done
 ```
 
@@ -466,6 +500,7 @@ patches/unlock-intent.patch        the unlock intent patch, from curbox-android 
 patches/ui-hider-watch.patch       the UI hider fix, from curbox-android branch patch/ui-hider-watch
 patches/warning-card.patch         the warning screen layout, from curbox-android branch curbox-8
 patches/website-allow-list.patch   websites that stay open, from curbox-android branch curbox-8
+patches/zz-reenable-blocks.patch   blocks turn back on at day end, last commit on curbox-android branch curbox-8
 patches-later/view-overlaps.patch  the overlap viewer (Curbox 7 version, not built), from curbox-android branch patch/view-overlaps
 scripts/refresh-patch.sh           moves one patch onto a new Curbox release and re-exports it
 doc/adr/                           decision records (why a patch is shaped the way it is)
