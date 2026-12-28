@@ -1,0 +1,177 @@
+From f33378b0312b00f6187734728523537294e7097c Mon Sep 17 00:00:00 2001
+From: Curbox Patcher <curbox-patcher@example.invalid>
+Date: Sun, 27 Dec 2026 22:50:02 -0600
+Subject: [PATCH] feat(change delay): a custom wait in minutes
+
+The settings change delay offered fixed waits only (10 minutes, 1 hour,
+4 hours, 12 hours, 1 day, 2 days). A new Custom chip asks for a number of
+minutes, from 1 to 2880 (2 days, the longest chip), so a typo can't lock
+settings for weeks. The chip then shows the wait, for example "30 minutes".
+
+Nothing else changes: the wait is stored in delayMinutes as before, a longer
+wait applies right away and a shorter one waits out the current one. A typed
+wait that has its own chip selects that chip.
+---
+ .../advanced/TamperProtectionFragment.kt      | 64 +++++++++++++++++--
+ .../res/layout/fragment_tamper_protection.xml |  7 ++
+ app/src/main/res/values/strings.xml           | 10 +++
+ 3 files changed, 77 insertions(+), 4 deletions(-)
+
+diff --git a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/TamperProtectionFragment.kt b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/TamperProtectionFragment.kt
+index 4ab1f89..bf81847 100644
+--- a/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/TamperProtectionFragment.kt
++++ b/app/src/main/java/neth/iecal/curbox/ui/fragments/main/reducers/advanced/TamperProtectionFragment.kt
+@@ -70,6 +70,10 @@ class TamperProtectionFragment : Fragment() {
+     private var pendingDetails: Map<String, CharSequence> = emptyMap()
+     /** The choice the user tapped but has not saved, or [View.NO_ID]. */
+     private var unsavedChip = View.NO_ID
++    /** The minutes typed for the Custom choice, used while [unsavedChip] is that chip. */
++    private var customMinutes = 0
++    /** The longest custom wait, the same as the longest chip, so a typo can't lock settings for weeks. */
++    private val maxCustomMinutes = 2880
+ 
+     private var renderedPendingKey = ""
+     private var renderedSections: List<Boolean>? = null
+@@ -115,6 +119,7 @@ class TamperProtectionFragment : Fragment() {
+         binding.btnHelp.setOnClickListener { showHelp(it) }
+         binding.switchAntiUninstall.setOnClickListener { onAntiUninstallClicked() }
+         binding.chipsLoosen.children.forEach { chip -> chip.setOnClickListener { preview(chip.id) } }
++        binding.chipCustom.setOnClickListener { askCustomDelay() }
+         binding.btnCancelChoice.setOnClickListener { preview(View.NO_ID) }
+         binding.btnSaveChoice.setOnClickListener { saveChoice() }
+         binding.btnEscapeKey.setOnClickListener {
+@@ -176,10 +181,24 @@ class TamperProtectionFragment : Fragment() {
+     private fun render() {
+         val delay = requestedDelay ?: return
+         val savedChip = savedChip(delay)
+-        if (unsavedChip == savedChip) unsavedChip = View.NO_ID
++        // Two custom waits share the chip, so they are the same only when their minutes are
++        val sameAsSaved = unsavedChip == savedChip &&
++            (unsavedChip != R.id.chip_custom || customMinutes == delay.delayMinutes)
++        if (sameAsSaved) unsavedChip = View.NO_ID
+         val hasUnsaved = unsavedChip != View.NO_ID
+         val shownChip = if (hasUnsaved) unsavedChip else savedChip
+         leaveCallback.isEnabled = hasUnsaved
++        // The Custom chip names its wait: the one just typed, or the saved one
++        val shownCustomMinutes = when {
++            shownChip != R.id.chip_custom -> 0
++            hasUnsaved -> customMinutes
++            else -> delay.delayMinutes
++        }
++        binding.chipCustom.text = if (shownCustomMinutes > 0) {
++            resources.getQuantityString(R.plurals.change_delay_custom_minutes, shownCustomMinutes, shownCustomMinutes)
++        } else {
++            getString(R.string.change_delay_custom)
++        }
+ 
+         showSections(
+             loosenResult = shownChip != R.id.chip_now,
+@@ -210,13 +229,13 @@ class TamperProtectionFragment : Fragment() {
+     }
+ 
+     /**
+-     * The chip that matches the saved settings, or [View.NO_ID] for a wait that has no chip. While
++     * The chip that matches the saved settings, or the Custom chip for a wait that has no chip. While
+      * unlocked, "After I unlock" holds nothing, so the delay underneath it shows instead.
+      */
+     private fun savedChip(delay: SettingsChangeDelayConfig): Int = when {
+         delay.isHeldByLock(isLocked) -> R.id.chip_unlock
+         delay.isEnabled && delay.delayMinutes > 0 ->
+-            chipMinutes.entries.find { it.value == delay.delayMinutes }?.key ?: View.NO_ID
++            chipMinutes.entries.find { it.value == delay.delayMinutes }?.key ?: R.id.chip_custom
+         else -> R.id.chip_now
+     }
+ 
+@@ -285,6 +304,43 @@ class TamperProtectionFragment : Fragment() {
+         render()
+     }
+ 
++    /** Asks for a wait in minutes that has no chip of its own, then previews it like a chip. */
++    private fun askCustomDelay() {
++        // The tap checked the chip. Show the real choice again until a wait is entered.
++        render()
++        val context = requireContext()
++        val saved = requestedDelay?.takeIf { savedChip(it) == R.id.chip_custom }?.delayMinutes ?: 0
++        val shown = if (unsavedChip == R.id.chip_custom) customMinutes else saved
++        val input = android.widget.EditText(context).apply {
++            inputType = android.text.InputType.TYPE_CLASS_NUMBER
++            hint = getString(R.string.change_delay_custom_hint, maxCustomMinutes)
++            if (shown > 0) setText(shown.toString())
++        }
++        val side = (24 * resources.displayMetrics.density).toInt()
++        val container = android.widget.FrameLayout(context).apply {
++            setPadding(side, 0, side, 0)
++            addView(input)
++        }
++        MaterialAlertDialogBuilder(context)
++            .setTitle(R.string.change_delay_custom_title)
++            .setView(container)
++            .setNegativeButton(R.string.cancel, null)
++            .setPositiveButton(R.string.done) { _, _ ->
++                val minutes = input.text.toString().trim().toIntOrNull()
++                if (minutes == null || minutes < 1 || minutes > maxCustomMinutes) {
++                    Toast.makeText(
++                        context, getString(R.string.change_delay_custom_invalid, maxCustomMinutes), Toast.LENGTH_SHORT
++                    ).show()
++                } else {
++                    // A wait that has its own chip is that chip
++                    val chip = chipMinutes.entries.find { it.value == minutes }?.key
++                    if (chip == null) customMinutes = minutes
++                    preview(chip ?: R.id.chip_custom)
++                }
++            }
++            .show()
++    }
++
+     /**
+      * Asks the gate to change when weaker changes start. Stricter values apply right away; anything
+      * weaker is shown as requested while the current live value stays enforced until its deadline.
+@@ -305,7 +361,7 @@ class TamperProtectionFragment : Fragment() {
+             R.id.chip_unlock -> liveDelay.copy(requireTamperProtectionOff = true)
+             else -> requested.copy(
+                 isEnabled = true,
+-                delayMinutes = chipMinutes.getValue(unsavedChip),
++                delayMinutes = if (unsavedChip == R.id.chip_custom) customMinutes else chipMinutes.getValue(unsavedChip),
+                 requireTamperProtectionOff = false
+             )
+         }
+diff --git a/app/src/main/res/layout/fragment_tamper_protection.xml b/app/src/main/res/layout/fragment_tamper_protection.xml
+index 3c033fc..70b973c 100644
+--- a/app/src/main/res/layout/fragment_tamper_protection.xml
++++ b/app/src/main/res/layout/fragment_tamper_protection.xml
+@@ -201,6 +201,13 @@
+                         android:layout_height="wrap_content"
+                         android:text="@string/change_delay_2d" />
+ 
++                    <com.google.android.material.chip.Chip
++                        android:id="@+id/chip_custom"
++                        style="@style/Widget.Material3.Chip.Filter"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:text="@string/change_delay_custom" />
++
+                     <com.google.android.material.chip.Chip
+                         android:id="@+id/chip_unlock"
+                         style="@style/Widget.Material3.Chip.Filter"
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index d1170e9..77cb80f 100755
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -2374,4 +2374,14 @@
+     <string name="block_mode_name_block">Block Mode</string>
+     <string name="block_mode_name_whitelist">Whitelist Mode</string>
+     <string name="allow_certain_websites_switch">Allow certain websites</string>
++
++    <!-- A custom wait for the settings change delay -->
++    <string name="change_delay_custom">Custom</string>
++    <string name="change_delay_custom_title">Custom wait</string>
++    <string name="change_delay_custom_hint">Minutes, 1 to %1$d</string>
++    <string name="change_delay_custom_invalid">Enter a number of minutes from 1 to %1$d</string>
++    <plurals name="change_delay_custom_minutes">
++        <item quantity="one">%d minute</item>
++        <item quantity="other">%d minutes</item>
++    </plurals>
+ </resources>
+-- 
+2.43.0
+

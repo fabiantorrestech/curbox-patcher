@@ -1,6 +1,6 @@
 # curbox-patcher
 
-Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with fourteen extra patches:
+Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid flavor) with fifteen extra patches:
 
 - **Grayscale: Curbox only switches off a grayscale filter it switched on itself.** Filters that you or another app (such as GrayScaler+) turn on are left alone. With no grayscale groups, or all groups disabled, Curbox never changes the grayscale setting.
 - **Firefox: links opened from another app are checked right away.** In stock Curbox, a link opened in Firefox from a text or chat showed its first page unblocked, and the block only came on the first tap inside the page.
@@ -16,6 +16,7 @@ Builds [Curbox](https://github.com/curbox-app/curbox-android) releases (fdroid f
 - **Notification filter: only the apps you allow can notify you.** Notifications from every other app are taken away as they arrive and kept in a list you can read any time (for 7 days), like the filter in Minimalist Phone, but without using it as your launcher. Rules per app and per type of notification, sensible defaults (people, time and money apps), a quiet count notification, reminders at times you pick, and optional filtering of apps an app group is blocking.
 - **Auto Re-enable: a block you switch off comes back at day end.** A block that is switched off and left off turns back on at the next day end (the unlock waits' day end). One main switch (Reducers > Advanced > Unlock waits), plus a choice per block in its editor: main setting, always or never. A block's own choice wins by default; a setting lets the main switch decide for every block instead. Giving any of it up is a weaker change, so it waits out the settings change delay. Built as a test build, not yet checked on a phone (see its section).
 - **Block Mode and Whitelist Mode, and an Allow certain websites switch.** The group editor's "What this group blocks" choice is now called Block Mode (only the apps and websites you pick) and Whitelist Mode (all apps except the ones you allow). In Block Mode, a group that blocks a browser has an **Allow certain websites** switch: off, the browser is blocked in full; on, you choose the quick windows, web apps and websites that stay open. Turning it on waits out the settings change delay. Built as a test build, not yet checked on a phone (see its section).
+- **Custom wait for the settings change delay.** Next to 10 minutes, 1 hour and the other fixed waits, a **Custom** chip takes a number of minutes (1 to 2880), for example 30. Built as a test build, not yet checked on a phone.
 
 Unofficial build, not made by the Curbox developers. Supports Curbox **8 and later**. The patches are made against Curbox 8; the builds for Curbox 6 and 7 stay under Releases. The overlap viewer is set aside in `patches-later/` until it is rebuilt for Curbox 8 (see below).
 
@@ -319,13 +320,21 @@ Only one Curbox file, `trackers/WebsiteUsageTracker.kt`, and no settings or stor
 - **Files:** `QuickBrowserConfig.kt` (`allowCertainWebsites`, `effective()`), `AppBlocker.kt` (reads the effective setting), `QuickBrowserRow.kt`, `QuickBrowserText.kt`, `CreateAppGroupFragment.kt`, `LinkedBlocksUiText.kt`, the editor layout and `strings.xml`. Unit tested in `AllowCertainWebsitesTest.kt`. The patch file is named `zz-website-switch` so it applies last.
 - **Checked:** built by this repo's workflow as a test build. 4 new unit tests pass, and the existing allowed websites, quick browser and linked blocks tests still pass. **Not checked on an emulator or phone.**
 
+### What the custom delay patch changes
+
+- **What it adds.** Reducers > Advanced > Tamper protection lists fixed waits for the settings change delay (10 minutes, 1 hour, 4 hours, 12 hours, 1 day, 2 days). A new **Custom** chip asks for minutes and then shows them, for example "30 minutes".
+- **Limits.** 1 to 2880 minutes (2 days, the longest chip). A longer wait applies right away and can only be shortened by waiting it out, so the limit keeps a typo from locking settings for weeks.
+- **Nothing else changes.** The wait is stored in `delayMinutes` as before. A typed wait that has its own chip (60, 240 and so on) selects that chip.
+- **Files:** `TamperProtectionFragment.kt`, its layout and `strings.xml`. The patch file is named `zzz-custom-delay` so it applies last.
+- **Checked:** built by this repo's workflow as a test build. **Not checked on an emulator or phone.**
+
 ## Patching it yourself
 
 **Since Curbox 8 the patches are one stack.** Several depend on each other (the notification filter and unlock intent use linked blocks; the memory fix saves the notification filter's state; unlock intent uses unlock waits). The `curbox-8` branch in the `curbox-android` checkout holds tag `8` plus one commit per patch, in file name order. To change a patch, edit its commit on that branch (`git rebase -i 8`), build with `./gradlew assembleFdroidDebug testFdroidDebugUnitTest`, then export every commit again in order:
 
 ```bash
 cd ../curbox-android
-names=(firefox-url-rescan grayscale linked-blocks notification-filter privacy-logs quick-browser service-leak ui-hider-watch unlock-gap unlock-intent warning-card website-allow-list zz-reenable-blocks zz-website-switch)
+names=(firefox-url-rescan grayscale linked-blocks notification-filter privacy-logs quick-browser service-leak ui-hider-watch unlock-gap unlock-intent warning-card website-allow-list zz-reenable-blocks zz-website-switch zzz-custom-delay)
 i=0; for c in $(git rev-list --reverse 8..curbox-8); do git format-patch -1 "$c" --stdout > "../curbox-patcher/patches/${names[$i]}.patch"; i=$((i+1)); done
 ```
 
@@ -516,7 +525,8 @@ patches/ui-hider-watch.patch       the UI hider fix, from curbox-android branch 
 patches/warning-card.patch         the warning screen layout, from curbox-android branch curbox-8
 patches/website-allow-list.patch   websites that stay open, from curbox-android branch curbox-8
 patches/zz-reenable-blocks.patch   Auto Re-enable: blocks turn back on at day end, from curbox-android branch curbox-8
-patches/zz-website-switch.patch   Block Mode and Whitelist Mode names, Allow certain websites switch, last commit on curbox-android branch curbox-8
+patches/zz-website-switch.patch   Block Mode and Whitelist Mode names, Allow certain websites switch, from curbox-android branch curbox-8
+patches/zzz-custom-delay.patch   custom wait for the settings change delay, last commit on curbox-android branch curbox-8
 patches-later/view-overlaps.patch  the overlap viewer (Curbox 7 version, not built), from curbox-android branch patch/view-overlaps
 scripts/refresh-patch.sh           moves one patch onto a new Curbox release and re-exports it
 doc/adr/                           decision records (why a patch is shaped the way it is)
